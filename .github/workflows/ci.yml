@@ -7,7 +7,7 @@ on:
 
 env:
   CGO_ENABLED: "0"
-  NTMEDIABOX_REQUIRE_SANDBOX: "1"
+  NT_REQUIRE_SANDBOX: "1"
 
 jobs:
   test:
