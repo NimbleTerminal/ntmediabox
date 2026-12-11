@@ -24,6 +24,10 @@ const (
 // ErrUnavailable means this machine cannot enforce the requested OS sandbox policy.
 var ErrUnavailable = ntconfine.ErrUnavailable
 
+// ErrCgoStage means the Linux stage process is linked with cgo and cannot
+// confine all of its OS threads.
+var ErrCgoStage = ntconfine.ErrCgoStage
+
 // Mechanism names the OS sandbox mechanism used to confine a worker process.
 type Mechanism = ntconfine.Mechanism
 
@@ -48,6 +52,11 @@ var EncodeStageSpec = ntconfine.EncodeStageSpec
 
 // DecodeStageSpec decodes a raw URL-safe base64 StageSpec token.
 var DecodeStageSpec = ntconfine.DecodeStageSpec
+
+// HideCommandLine overwrites the arguments this process was started with so
+// that no other process (including a confined worker on macOS) can read them,
+// while os.Args keeps copies. Call it first thing in main before parsing flags.
+var HideCommandLine = ntconfine.HideCommandLine
 
 // HelperConfig configures how StartHelper or Command launches a confined worker.
 type HelperConfig = ntconfine.HelperConfig
@@ -84,6 +93,12 @@ func Probe() Support {
 	return ntconfine.Probe()
 }
 
+// MetadataAvailable reports whether a worker launched with cfg can be given
+// Policy.AllowMetadata.
+func MetadataAvailable(cfg HelperConfig) error {
+	return ntconfine.MetadataAvailable(cfg)
+}
+
 // Command constructs the confined (or unsandboxed fallback when
 // Policy.AllowUnsandboxed is true and OS enforcement is unavailable) *exec.Cmd
 // for a worker without starting it or attaching a socketpair.
@@ -115,6 +130,8 @@ func WorkerConn() io.ReadWriteCloser {
 }
 
 // KillHelper terminates a worker process (and its process group on Unix) by PID.
+// Call it only while neither Helper.Wait nor Helper.Close has been called and
+// the worker has not been reaped; prefer Helper.Close.
 func KillHelper(pid int) {
 	ntconfine.KillHelper(pid)
 }

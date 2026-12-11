@@ -5,13 +5,16 @@ package ntmediabox
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +24,7 @@ const (
 	probeMarker   = "nt-helper-probe"
 	hostileMarker = "nt-helper-hostile"
 	sleepMarker   = "nt-helper-sleep"
+	exitMarker    = "nt-helper-exit"
 )
 
 func TestMain(m *testing.M) {
@@ -39,6 +43,10 @@ func TestMain(m *testing.M) {
 		_ = WorkerConn()
 		time.Sleep(10 * time.Second)
 		os.Exit(0)
+	}
+	if len(os.Args) == 3 && os.Args[1] == exitMarker {
+		code, _ := strconv.Atoi(os.Args[2])
+		os.Exit(code)
 	}
 	if len(os.Args) >= 2 && strings.Contains(os.Args[1], probeMarker) {
 		var singleFile, siblingFile string
@@ -372,6 +380,73 @@ func TestCommandDoesNotPutPolicyPathsOnCommandLine(t *testing.T) {
 		if len(arg) > 256 {
 			t.Fatalf("Command passed large inline token (%d bytes) in argv", len(arg))
 		}
+	}
+}
+
+func TestHelperWaitReportsWorkerExit(t *testing.T) {
+	if ErrCgoStage == nil || HideCommandLine == nil {
+		t.Fatal("expected ntconfine re-exports to be non-nil")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		t.Fatal(err)
+	}
+	pol := DefaultPolicy(exe)
+	pol.AllowUnsandboxed = true
+	if runtime.GOOS == "darwin" && Available() {
+		if err := MetadataAvailable(HelperConfig{Policy: pol, WorkerPath: exe, StagePath: exe}); err != nil {
+			t.Fatalf("MetadataAvailable on macOS: %v", err)
+		}
+	}
+
+	okHelper, err := StartHelper(HelperConfig{
+		Policy:     pol,
+		WorkerPath: exe,
+		WorkerArgs: []string{exitMarker, "0"},
+		StagePath:  exe,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = okHelper.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := okHelper.Wait(ctx)
+	if err != nil {
+		t.Fatalf("Wait(exit 0) = %v, want nil", err)
+	}
+	if st == nil || st.ExitCode() != 0 {
+		t.Fatalf("Wait(exit 0) state = %v, want exit code 0", st)
+	}
+	if err := okHelper.Close(); err != nil {
+		t.Fatalf("Close after Wait: %v", err)
+	}
+	if st2, err2 := okHelper.Wait(ctx); err2 != nil || st2 != st {
+		t.Fatalf("Wait after Close = (%v, %v), want (%v, nil)", st2, err2, st)
+	}
+
+	failHelper, err := StartHelper(HelperConfig{
+		Policy:     pol,
+		WorkerPath: exe,
+		WorkerArgs: []string{exitMarker, "7"},
+		StagePath:  exe,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = failHelper.Close() }()
+
+	st, err = failHelper.Wait(ctx)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("Wait(exit 7) err = %v, want *exec.ExitError", err)
+	}
+	if st == nil || st.ExitCode() != 7 {
+		t.Fatalf("Wait(exit 7) state = %v, want exit code 7", st)
 	}
 }
 
