@@ -179,6 +179,11 @@ func (c *serveBenchConn) finishMessage() {
 	}
 }
 
+// maxBackgroundBytesPerFrame bounds process-wide runtime.MemStats.TotalAlloc
+// noise (for example from -race or background runtime housekeeping) per frame
+// while remaining more than three orders of magnitude below a 3.7 MB frame.
+const maxBackgroundBytesPerFrame = 1024
+
 func measureBytesPerRun(runs int, fn func()) uint64 {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	fn()
@@ -189,6 +194,20 @@ func measureBytesPerRun(runs int, fn func()) uint64 {
 	}
 	runtime.ReadMemStats(&after)
 	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
+}
+
+func assertNoFrameAlloc(t *testing.T, label string, runs, frameBytes int, step func()) {
+	t.Helper()
+	allocs := testing.AllocsPerRun(runs, step)
+	bytesPerFrame := measureBytesPerRun(runs, step)
+	t.Logf("%s: %.1f allocs/frame, %d B/frame (frame payload %d B)", label, allocs, bytesPerFrame, frameBytes)
+	if allocs != 0 {
+		t.Fatalf("%s allocated %.1f allocs/frame (%d B/frame); want 0 allocs", label, allocs, bytesPerFrame)
+	}
+	if bytesPerFrame > maxBackgroundBytesPerFrame {
+		t.Fatalf("%s allocated %d B/frame (limit %d B/frame for a %d B frame)",
+			label, bytesPerFrame, maxBackgroundBytesPerFrame, frameBytes)
+	}
 }
 
 func TestServeFrameReusesMemory(t *testing.T) {
@@ -238,17 +257,12 @@ func TestServeFrameReusesMemory(t *testing.T) {
 					conn.lastW, conn.lastH, conn.firstPix, conn.lastPix, dec.marker)
 			}
 
-			allocs := testing.AllocsPerRun(runs, step)
-			bytesPerFrame := measureBytesPerRun(runs, step)
-			if allocs != 0 || bytesPerFrame != 0 {
-				t.Fatalf("Serve allocated %.1f allocs/frame (%d B/frame) for a %dx%d frame (%d pixel bytes); want 0 allocs and 0 B",
-					allocs, bytesPerFrame, w, h, w*h*4)
-			}
+			assertNoFrameAlloc(t, "Serve/"+tc.name, runs, w*h*4, step)
 		})
 	}
 
 	t.Run("public_Serve", func(t *testing.T) {
-		const liveRuns = 4
+		const liveRuns = 8
 		dec := newReusingDecoder(w, h, true)
 		conn := newServeBenchConn(w, h)
 		serveDone := make(chan error, 1)
@@ -271,12 +285,7 @@ func TestServeFrameReusesMemory(t *testing.T) {
 		<-dec.loaded
 		step := func() { <-conn.frameDone }
 		step() // warm up first status/frame tick
-		allocs := testing.AllocsPerRun(liveRuns, step)
-		bytesPerFrame := measureBytesPerRun(liveRuns, step)
-		if allocs != 0 || bytesPerFrame != 0 {
-			t.Fatalf("public Serve allocated %.1f allocs/frame (%d B/frame) for a %dx%d frame (%d pixel bytes); want 0 allocs and 0 B",
-				allocs, bytesPerFrame, w, h, w*h*4)
-		}
+		assertNoFrameAlloc(t, "Serve/public", liveRuns, w*h*4, step)
 	})
 }
 
@@ -459,12 +468,7 @@ func TestClientLentFrameReusesMemory(t *testing.T) {
 	// First frame allocates the reusable backing buffer.
 	step()
 
-	allocs := testing.AllocsPerRun(runs, step)
-	bytesPerFrame := measureBytesPerRun(runs, step)
-	if allocs != 0 || bytesPerFrame != 0 {
-		t.Fatalf("lent-frame Client allocated %.1f allocs/frame (%d B/frame) after first %dx%d frame; want 0 allocs and 0 B",
-			allocs, bytesPerFrame, w, h)
-	}
+	assertNoFrameAlloc(t, "Client/lent", runs, w*h*4, step)
 }
 
 func TestClientLentFrameGrowthShrinkValidationAndClose(t *testing.T) {
