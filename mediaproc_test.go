@@ -81,3 +81,50 @@ func TestRootReexportsPlaybackAndRender(t *testing.T) {
 		t.Fatalf("unexpected render response: %+v", resp)
 	}
 }
+
+func TestRootNewClientWithOptionsLendFrames(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
+	go func() {
+		_ = Serve(b, func(string) (Decoder, error) { return stubRootDecoder{}, nil })
+	}()
+
+	ptrs := make(chan *byte, 4)
+	c := NewClientWithOptions(a, ClientOptions{
+		LendFrames: true,
+		OnFrame: func(f Frame) {
+			if f.Image.Bounds() != image.Rect(0, 0, 2, 2) {
+				panic("unexpected bounds")
+			}
+			select {
+			case ptrs <- &f.Image.Pix[0]:
+			default:
+			}
+		},
+	})
+	defer func() { _ = c.Close() }()
+	if err := c.Handshake("video"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Resize(4, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Open("clip.mp4"); err != nil {
+		t.Fatal(err)
+	}
+	var p1, p2 *byte
+	select {
+	case p1 = <-ptrs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first lent frame")
+	}
+	select {
+	case p2 = <-ptrs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second lent frame")
+	}
+	if p1 != p2 {
+		t.Fatalf("lent frames did not reuse backing buffer: %p vs %p", p1, p2)
+	}
+}

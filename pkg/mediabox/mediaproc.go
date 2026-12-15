@@ -362,6 +362,9 @@ type Client struct {
 	onFrame    func(*image.RGBA)
 	onFrameGen func(Frame)
 	onKill     func()
+	lendFrames bool
+	frameBuf   []byte     // reader goroutine only; grown to validated w*h*4 when lendFrames is true
+	frameImg   image.RGBA // reader goroutine only; reused header when lendFrames is true
 	dead       chan struct{}
 	once       sync.Once
 
@@ -377,8 +380,40 @@ type Client struct {
 	maxH         int // largest height requested since start
 }
 
+// ClientOptions configures a host-side streaming media Client.
+type ClientOptions struct {
+	// OnStatus is called on the reader goroutine for each validated Status.
+	// It may be nil and must not block.
+	OnStatus func(Status)
+
+	// OnFrame is called on the reader goroutine for each validated video frame.
+	// It may be nil and must not block.
+	//
+	// When LendFrames is false (the default), OnFrame owns Frame.Image and
+	// Frame.Image.Pix and may retain them after returning.
+	//
+	// When LendFrames is true, Client reuses both the Frame.Image struct and
+	// its backing Frame.Image.Pix slice across frames: they are valid only
+	// until OnFrame returns, and the caller must not retain or mutate them
+	// after OnFrame returns. A caller that needs the pixels past OnFrame must
+	// copy Frame.Image.Pix (and any needed bounds metadata) into its own memory
+	// before returning.
+	OnFrame func(Frame)
+
+	// OnKill is invoked at most once when Close is called or when the
+	// connection terminates due to EOF, I/O error, or protocol violation.
+	OnKill func()
+
+	// LendFrames opts into reusing a single pixel buffer and image.RGBA
+	// header across frames instead of allocating a fresh *image.RGBA per
+	// frame. When true, Frame.Image and Frame.Image.Pix are borrowed and
+	// valid only until OnFrame returns.
+	LendFrames bool
+}
+
 // NewClient starts reading from conn. The callbacks run on the reader goroutine
-// and must not block.
+// and must not block. Each frame is delivered in a fresh *image.RGBA owned by
+// the onFrame callback, which may retain it after returning.
 func NewClient(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(*image.RGBA)) *Client {
 	c := &Client{
 		conn:     conn,
@@ -391,21 +426,45 @@ func NewClient(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(*ima
 }
 
 // NewClientWithGen starts reading from conn and delivers each decoded frame
-// together with the worker's active command generation.
+// together with the worker's active command generation. The callbacks run on
+// the reader goroutine and must not block. Each frame is delivered in a fresh
+// *image.RGBA owned by the onFrame callback, which may retain Frame.Image after
+// returning.
 func NewClientWithGen(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(Frame)) *Client {
-	return NewClientWithKill(conn, onStatus, onFrame, nil)
+	return NewClientWithOptions(conn, ClientOptions{
+		OnStatus: onStatus,
+		OnFrame:  onFrame,
+	})
 }
 
 // NewClientWithKill starts reading from conn, delivers each decoded frame with
 // the worker's active command generation, and invokes onKill when Close is
 // called or when the connection terminates due to EOF, I/O error, or protocol
-// violation.
+// violation. The callbacks run on the reader goroutine and must not block.
+// Each frame is delivered in a fresh *image.RGBA owned by the onFrame callback,
+// which may retain Frame.Image after returning.
 func NewClientWithKill(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(Frame), onKill func()) *Client {
+	return NewClientWithOptions(conn, ClientOptions{
+		OnStatus: onStatus,
+		OnFrame:  onFrame,
+		OnKill:   onKill,
+	})
+}
+
+// NewClientWithOptions starts reading from conn with the behavior configured
+// by opts. The callbacks run on the reader goroutine and must not block.
+//
+// When opts.LendFrames is false (the default), each frame is allocated in a
+// fresh *image.RGBA owned by opts.OnFrame. When opts.LendFrames is true,
+// Client reuses one pixel buffer and image.RGBA header across frames, so
+// Frame.Image and Frame.Image.Pix are valid only until opts.OnFrame returns.
+func NewClientWithOptions(conn io.ReadWriteCloser, opts ClientOptions) *Client {
 	c := &Client{
 		conn:       conn,
-		onStatus:   onStatus,
-		onFrameGen: onFrame,
-		onKill:     onKill,
+		onStatus:   opts.OnStatus,
+		onFrameGen: opts.OnFrame,
+		onKill:     opts.OnKill,
+		lendFrames: opts.LendFrames,
 		dead:       make(chan struct{}),
 	}
 	go c.read()
@@ -608,8 +667,13 @@ func (c *Client) Close() error {
 
 func (c *Client) read() {
 	var readErr error
-	defer func() { c.die(readErr) }()
+	defer func() {
+		c.frameBuf = nil
+		c.frameImg = image.RGBA{}
+		c.die(readErr)
+	}()
 	var head [5]byte
+	var fh [frameHeader]byte
 	for {
 		if _, err := io.ReadFull(c.conn, head[:]); err != nil {
 			readErr = err
@@ -643,7 +707,6 @@ func (c *Client) read() {
 				readErr = ErrProtocol
 				return
 			}
-			var fh [frameHeader]byte
 			if _, err := io.ReadFull(c.conn, fh[:]); err != nil {
 				readErr = err
 				return
@@ -655,15 +718,34 @@ func (c *Client) read() {
 			c.smu.Lock()
 			maxW, maxH := c.maxW, c.maxH
 			c.smu.Unlock()
-			// Checked before the pixels are allocated.
+			// Checked before pixel memory is allocated or grown.
 			if w < 1 || h < 1 || w > uint32(maxW) || h > uint32(maxH) || uint64(n) != 1+frameHeader+uint64(w)*uint64(h)*4 {
 				readErr = ErrProtocol
 				return
 			}
-			img := image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
-			if _, err := io.ReadFull(c.conn, img.Pix); err != nil {
-				readErr = err
-				return
+			var img *image.RGBA
+			if c.lendFrames {
+				need := int(w) * int(h) * 4
+				if cap(c.frameBuf) < need {
+					c.frameBuf = make([]byte, need)
+				}
+				pix := c.frameBuf[:need:need]
+				if _, err := io.ReadFull(c.conn, pix); err != nil {
+					readErr = err
+					return
+				}
+				c.frameImg = image.RGBA{
+					Pix:    pix,
+					Stride: int(w) * 4,
+					Rect:   image.Rect(0, 0, int(w), int(h)),
+				}
+				img = &c.frameImg
+			} else {
+				img = image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
+				if _, err := io.ReadFull(c.conn, img.Pix); err != nil {
+					readErr = err
+					return
+				}
 			}
 			if c.onFrame != nil {
 				c.onFrame(img)

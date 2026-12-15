@@ -77,17 +77,24 @@ type Unloader = mediabox.Unloader
 // Client is the host process's end of a media worker connection.
 type Client = mediabox.Client
 
+// ClientOptions configures a host-side streaming media Client.
+type ClientOptions = mediabox.ClientOptions
+
 // ErrProtocol indicates a wire protocol violation.
 var ErrProtocol = mediabox.ErrProtocol
 
 // NewClient starts reading from conn. The callbacks run on the reader goroutine
-// and must not block.
+// and must not block. Each frame is delivered in a fresh *image.RGBA owned by
+// the onFrame callback, which may retain it after returning.
 func NewClient(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(*image.RGBA)) *Client {
 	return mediabox.NewClient(conn, onStatus, onFrame)
 }
 
 // NewClientWithGen starts reading from conn and delivers each decoded frame
-// together with the worker's active command generation.
+// together with the worker's active command generation. The callbacks run on
+// the reader goroutine and must not block. Each frame is delivered in a fresh
+// *image.RGBA owned by the onFrame callback, which may retain Frame.Image after
+// returning.
 func NewClientWithGen(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(Frame)) *Client {
 	return mediabox.NewClientWithGen(conn, onStatus, onFrame)
 }
@@ -95,22 +102,56 @@ func NewClientWithGen(conn io.ReadWriteCloser, onStatus func(Status), onFrame fu
 // NewClientWithKill starts reading from conn, delivers each decoded frame with
 // the worker's active command generation, and invokes onKill when Close is
 // called or when the connection terminates due to EOF, I/O error, or protocol
-// violation.
+// violation. The callbacks run on the reader goroutine and must not block.
+// Each frame is delivered in a fresh *image.RGBA owned by the onFrame callback,
+// which may retain Frame.Image after returning.
 func NewClientWithKill(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(Frame), onKill func()) *Client {
 	return mediabox.NewClientWithKill(conn, onStatus, onFrame, onKill)
 }
 
+// NewClientWithOptions starts reading from conn with the behavior configured
+// by opts. The callbacks run on the reader goroutine and must not block.
+//
+// When opts.LendFrames is false (the default), each frame is allocated in a
+// fresh *image.RGBA owned by opts.OnFrame. When opts.LendFrames is true,
+// Client reuses one pixel buffer and image.RGBA header across frames, so
+// Frame.Image and Frame.Image.Pix are valid only until opts.OnFrame returns.
+func NewClientWithOptions(conn io.ReadWriteCloser, opts ClientOptions) *Client {
+	return mediabox.NewClientWithOptions(conn, opts)
+}
+
 // StartMediaHelper starts a confined worker process via StartHelper and returns
 // a Client wired to kill and reap the worker when closed or when a protocol
-// violation or EOF occurs.
+// violation or EOF occurs. Each frame is delivered in a fresh *image.RGBA owned
+// by the onFrame callback, which may retain Frame.Image after returning.
 func StartMediaHelper(cfg HelperConfig, onStatus func(Status), onFrame func(Frame)) (*Client, *Helper, error) {
+	return StartMediaHelperWithOptions(cfg, ClientOptions{
+		OnStatus: onStatus,
+		OnFrame:  onFrame,
+	})
+}
+
+// StartMediaHelperWithOptions starts a confined worker process via StartHelper
+// and returns a Client configured by opts and wired to kill and reap the
+// worker (before invoking opts.OnKill, if non-nil) when closed or when a
+// protocol violation, I/O error, or EOF occurs.
+//
+// When opts.LendFrames is false (the default), opts.OnFrame owns Frame.Image.
+// When opts.LendFrames is true, Frame.Image and Frame.Image.Pix are valid only
+// until opts.OnFrame returns.
+func StartMediaHelperWithOptions(cfg HelperConfig, opts ClientOptions) (*Client, *Helper, error) {
 	h, err := StartHelper(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	c := NewClientWithKill(h.Conn, onStatus, onFrame, func() {
+	userKill := opts.OnKill
+	opts.OnKill = func() {
 		_ = h.Close()
-	})
+		if userKill != nil {
+			userKill()
+		}
+	}
+	c := NewClientWithOptions(h.Conn, opts)
 	return c, h, nil
 }
 

@@ -346,12 +346,24 @@ func TestUnknownKindFails(t *testing.T) {
 	}
 }
 
-func rawClient(t *testing.T, w, h int) (*Client, net.Conn, chan *image.RGBA) {
+func rawClientMode(t *testing.T, w, h int, lend bool) (*Client, net.Conn, chan *image.RGBA) {
 	t.Helper()
 	a, b := net.Pipe()
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	frames := make(chan *image.RGBA, 4)
-	c := NewClient(a, nil, func(img *image.RGBA) { frames <- img })
+	var c *Client
+	if lend {
+		c = NewClientWithOptions(a, ClientOptions{
+			LendFrames: true,
+			OnFrame: func(f Frame) {
+				cp := image.NewRGBA(f.Image.Bounds())
+				copy(cp.Pix, f.Image.Pix)
+				frames <- cp
+			},
+		})
+	} else {
+		c = NewClient(a, nil, func(img *image.RGBA) { frames <- img })
+	}
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -366,6 +378,12 @@ func rawClient(t *testing.T, w, h int) (*Client, net.Conn, chan *image.RGBA) {
 		}
 	}
 	return c, b, frames
+}
+
+func forEachFrameMode(t *testing.T, fn func(t *testing.T, lend bool)) {
+	t.Helper()
+	t.Run("owned", func(t *testing.T) { fn(t, false) })
+	t.Run("lent", func(t *testing.T) { fn(t, true) })
 }
 
 func frameMsg(gen, seq uint64, w, h uint32, pix []byte) []byte {
@@ -390,72 +408,86 @@ func waitDead(t *testing.T, c *Client) {
 }
 
 func TestFrameSizeAcrossResize(t *testing.T) {
-	c, b, frames := rawClient(t, 4, 4)
-	if err := c.Resize(2, 2); err != nil { // smaller now; a 4×4 frame is still in flight
-		t.Fatal(err)
-	}
-	go func() { _, _ = b.Write(frameMsg(1, 1, 4, 4, make([]byte, 4*4*4))) }()
-	select {
-	case img := <-frames:
-		if img.Bounds().Dx() != 4 {
-			t.Fatal(img.Bounds())
+	forEachFrameMode(t, func(t *testing.T, lend bool) {
+		c, b, frames := rawClientMode(t, 4, 4, lend)
+		if err := c.Resize(2, 2); err != nil { // smaller now; a 4×4 frame is still in flight
+			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight frame at the earlier size refused")
-	}
-	go func() { _, _ = b.Write(frameMsg(1, 2, 5, 4, make([]byte, 5*4*4))) }() // larger than ever requested
-	waitDead(t, c)
+		go func() { _, _ = b.Write(frameMsg(1, 1, 4, 4, make([]byte, 4*4*4))) }()
+		select {
+		case img := <-frames:
+			if img.Bounds().Dx() != 4 {
+				t.Fatal(img.Bounds())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight frame at the earlier size refused")
+		}
+		go func() { _, _ = b.Write(frameMsg(1, 2, 5, 4, make([]byte, 5*4*4))) }() // larger than ever requested
+		waitDead(t, c)
+	})
 }
 
 func TestOversizeFrameKills(t *testing.T) {
-	c, b, _ := rawClient(t, 4, 4)
-	go func() { _, _ = b.Write(frameMsg(1, 1, MaxFrameSide+1, 1, nil)) }()
-	waitDead(t, c)
+	forEachFrameMode(t, func(t *testing.T, lend bool) {
+		c, b, _ := rawClientMode(t, 4, 4, lend)
+		go func() { _, _ = b.Write(frameMsg(1, 1, MaxFrameSide+1, 1, nil)) }()
+		waitDead(t, c)
+	})
 }
 
 func TestLengthLieKills(t *testing.T) {
-	c, b, _ := rawClient(t, 4, 4)
-	go func() { _, _ = b.Write(frameMsg(1, 1, 2, 2, make([]byte, 3))) }() // 2×2 needs 16 bytes
-	waitDead(t, c)
+	forEachFrameMode(t, func(t *testing.T, lend bool) {
+		c, b, _ := rawClientMode(t, 4, 4, lend)
+		go func() { _, _ = b.Write(frameMsg(1, 1, 2, 2, make([]byte, 3))) }() // 2×2 needs 16 bytes
+		waitDead(t, c)
+	})
 }
 
 func TestHugeLengthKillsWithoutAllocating(t *testing.T) {
-	c, b, _ := rawClient(t, 4, 4)
-	go func() { _, _ = b.Write([]byte{0xff, 0xff, 0xff, 0xff, msgFrame}) }()
-	waitDead(t, c)
+	forEachFrameMode(t, func(t *testing.T, lend bool) {
+		c, b, _ := rawClientMode(t, 4, 4, lend)
+		go func() { _, _ = b.Write([]byte{0xff, 0xff, 0xff, 0xff, msgFrame}) }()
+		waitDead(t, c)
+	})
 }
 
 func TestBadMessageKills(t *testing.T) {
-	c, b, _ := rawClient(t, 4, 4)
-	go func() { _, _ = b.Write([]byte{0, 0, 0, 1, 99}) }()
-	waitDead(t, c)
+	forEachFrameMode(t, func(t *testing.T, lend bool) {
+		c, b, _ := rawClientMode(t, 4, 4, lend)
+		go func() { _, _ = b.Write([]byte{0, 0, 0, 1, 99}) }()
+		waitDead(t, c)
+	})
 }
 
 func TestHostileStatusTrackCountKills(t *testing.T) {
-	c, b, _ := rawClient(t, 4, 4)
-	var body bytes.Buffer
-	_ = binary.Write(&body, binary.BigEndian, uint64(1)) // gen
-	body.WriteByte(byte(Playing))                        // state
-	_ = binary.Write(&body, binary.BigEndian, uint64(0)) // pos
-	_ = binary.Write(&body, binary.BigEndian, uint64(0)) // dur
-	_ = binary.Write(&body, binary.BigEndian, uint16(0)) // err len
-	_ = binary.Write(&body, binary.BigEndian, uint16(0)) // captionText len
-	body.WriteByte(maxTracks + 1)                        // illegal track count
-	var msg bytes.Buffer
-	_ = binary.Write(&msg, binary.BigEndian, uint32(1+body.Len()))
-	msg.WriteByte(msgStatus)
-	msg.Write(body.Bytes())
-	go func() { _, _ = b.Write(msg.Bytes()) }()
-	waitDead(t, c)
+	forEachFrameMode(t, func(t *testing.T, lend bool) {
+		c, b, _ := rawClientMode(t, 4, 4, lend)
+		var body bytes.Buffer
+		_ = binary.Write(&body, binary.BigEndian, uint64(1)) // gen
+		body.WriteByte(byte(Playing))                        // state
+		_ = binary.Write(&body, binary.BigEndian, uint64(0)) // pos
+		_ = binary.Write(&body, binary.BigEndian, uint64(0)) // dur
+		_ = binary.Write(&body, binary.BigEndian, uint16(0)) // err len
+		_ = binary.Write(&body, binary.BigEndian, uint16(0)) // captionText len
+		body.WriteByte(maxTracks + 1)                        // illegal track count
+		var msg bytes.Buffer
+		_ = binary.Write(&msg, binary.BigEndian, uint32(1+body.Len()))
+		msg.WriteByte(msgStatus)
+		msg.Write(body.Bytes())
+		go func() { _, _ = b.Write(msg.Bytes()) }()
+		waitDead(t, c)
+	})
 }
 
 func TestDeadClosesOnEOF(t *testing.T) {
-	c, b, _ := rawClient(t, 0, 0)
-	_ = b.Close()
-	waitDead(t, c)
-	if err := c.Play(); err == nil {
-		t.Fatal("write after death succeeded")
-	}
+	forEachFrameMode(t, func(t *testing.T, lend bool) {
+		c, b, _ := rawClientMode(t, 0, 0, lend)
+		_ = b.Close()
+		waitDead(t, c)
+		if err := c.Play(); err == nil {
+			t.Fatal("write after death succeeded")
+		}
+	})
 }
 
 func TestOpenRejectsNonBareFilenames(t *testing.T) {
@@ -642,6 +674,11 @@ func TestServeExitsCleanlyWithoutLeakingReaderGoroutine(t *testing.T) {
 
 func FuzzClientRead(f *testing.F) {
 	f.Add(frameMsg(1, 1, 2, 2, make([]byte, 16)))
+	var multiFrame bytes.Buffer
+	multiFrame.Write(frameMsg(1, 1, 4, 4, make([]byte, 4*4*4)))
+	multiFrame.Write(frameMsg(1, 2, 2, 2, make([]byte, 2*2*4)))
+	multiFrame.Write(frameMsg(1, 3, 8, 8, make([]byte, 8*8*4)))
+	f.Add(multiFrame.Bytes())
 	f.Add([]byte{0, 0, 0, 1, 99})
 	f.Add([]byte{0xff, 0xff, 0xff, 0xff})
 	f.Add([]byte{0, 0, 0, 3, msgStatus, 1, 2})
@@ -658,26 +695,50 @@ func FuzzClientRead(f *testing.F) {
 	statusMsg := append([]byte{0, 0, 0, byte(1 + len(statusBody)), msgStatus}, statusBody...)
 	f.Add(statusMsg)
 	f.Fuzz(func(t *testing.T, data []byte) {
-		a, b := net.Pipe()
-		defer func() { _ = a.Close() }()
-		defer func() { _ = b.Close() }()
-		c := NewClient(a, func(Status) {}, func(*image.RGBA) {})
-		go func() {
-			buf := make([]byte, 64)
-			for {
-				if _, err := b.Read(buf); err != nil {
-					return
-				}
+		for _, lend := range []bool{false, true} {
+			a, b := net.Pipe()
+			var c *Client
+			if lend {
+				c = NewClientWithOptions(a, ClientOptions{
+					LendFrames: true,
+					OnStatus:   func(Status) {},
+					OnFrame: func(fr Frame) {
+						rect := fr.Image.Bounds()
+						if rect.Dx() < 1 || rect.Dy() < 1 || rect.Dx() > 8 || rect.Dy() > 8 ||
+							fr.Image.Stride != rect.Dx()*4 || len(fr.Image.Pix) != rect.Dx()*rect.Dy()*4 {
+							t.Fatalf("invalid lent frame geometry: %v stride=%d len=%d", rect, fr.Image.Stride, len(fr.Image.Pix))
+						}
+						_ = fr.Image.Pix[0]
+						_ = fr.Image.Pix[len(fr.Image.Pix)-1]
+					},
+				})
+			} else {
+				c = NewClient(a, func(Status) {}, func(img *image.RGBA) {
+					rect := img.Bounds()
+					if rect.Dx() < 1 || rect.Dy() < 1 || rect.Dx() > 8 || rect.Dy() > 8 || len(img.Pix) != rect.Dx()*rect.Dy()*4 {
+						t.Fatalf("invalid owned frame geometry: %v len=%d", rect, len(img.Pix))
+					}
+				})
 			}
-		}()
-		_ = c.Resize(8, 8)
-		go func() {
-			_, _ = b.Write(data)
+			go func() {
+				buf := make([]byte, 64)
+				for {
+					if _, err := b.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+			_ = c.Resize(8, 8)
+			go func() {
+				_, _ = b.Write(data)
+				_ = b.Close()
+			}()
+			select {
+			case <-c.Dead():
+			case <-time.After(50 * time.Millisecond):
+			}
+			_ = a.Close()
 			_ = b.Close()
-		}()
-		select {
-		case <-c.Dead():
-		case <-time.After(50 * time.Millisecond):
 		}
 	})
 }

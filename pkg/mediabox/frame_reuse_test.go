@@ -396,3 +396,349 @@ func benchmarkClientReadOwned(b *testing.B, w, h int) {
 
 func BenchmarkClientReadOwned720x1280(b *testing.B)  { benchmarkClientReadOwned(b, 720, 1280) }
 func BenchmarkClientReadOwned1920x1080(b *testing.B) { benchmarkClientReadOwned(b, 1920, 1080) }
+
+func benchmarkClientReadLent(b *testing.B, w, h int) {
+	conn := newFakeClientFrameConn(w, h)
+	delivered := make(chan struct{}, 1)
+	client := NewClientWithOptions(conn, ClientOptions{
+		LendFrames: true,
+		OnFrame: func(f Frame) {
+			if len(f.Image.Pix) != w*h*4 {
+				panic("bad frame length")
+			}
+			delivered <- struct{}{}
+		},
+	})
+	defer func() { _ = client.Close() }()
+	if err := client.Resize(w, h); err != nil {
+		b.Fatal(err)
+	}
+
+	conn.tokens <- struct{}{}
+	<-delivered
+
+	b.SetBytes(int64(5 + frameHeader + w*h*4))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		conn.tokens <- struct{}{}
+		<-delivered
+	}
+	b.StopTimer()
+}
+
+func BenchmarkClientReadLent720x1280(b *testing.B)  { benchmarkClientReadLent(b, 720, 1280) }
+func BenchmarkClientReadLent1920x1080(b *testing.B) { benchmarkClientReadLent(b, 1920, 1080) }
+
+func TestClientLentFrameReusesMemory(t *testing.T) {
+	const (
+		w    = 720
+		h    = 1280
+		runs = 20
+	)
+	conn := newFakeClientFrameConn(w, h)
+	delivered := make(chan struct{}, 1)
+	client := NewClientWithOptions(conn, ClientOptions{
+		LendFrames: true,
+		OnFrame: func(f Frame) {
+			if f.Image.Bounds() != image.Rect(0, 0, w, h) || f.Image.Stride != w*4 || len(f.Image.Pix) != w*h*4 {
+				panic("unexpected lent frame geometry")
+			}
+			delivered <- struct{}{}
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Resize(w, h); err != nil {
+		t.Fatal(err)
+	}
+
+	step := func() {
+		conn.tokens <- struct{}{}
+		<-delivered
+	}
+	// First frame allocates the reusable backing buffer.
+	step()
+
+	allocs := testing.AllocsPerRun(runs, step)
+	bytesPerFrame := measureBytesPerRun(runs, step)
+	if allocs != 0 || bytesPerFrame != 0 {
+		t.Fatalf("lent-frame Client allocated %.1f allocs/frame (%d B/frame) after first %dx%d frame; want 0 allocs and 0 B",
+			allocs, bytesPerFrame, w, h)
+	}
+}
+
+func TestClientLentFrameGrowthShrinkValidationAndClose(t *testing.T) {
+	a, b := io.Pipe()
+	// Bidirectional fake connection: Client reads from a (fed by bw) and writes control frames to io.Discard.
+	conn := &struct {
+		io.Reader
+		io.Writer
+		io.Closer
+	}{
+		Reader: a,
+		Writer: io.Discard,
+		Closer: a,
+	}
+	t.Cleanup(func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+
+	type observed struct {
+		gen, seq uint64
+		rect     image.Rectangle
+		stride   int
+		pixLen   int
+		pixCap   int
+		pixPtr   *byte
+		imgPtr   *image.RGBA
+		copyPix  []byte
+	}
+	got := make(chan observed, 1)
+	client := NewClientWithOptions(conn, ClientOptions{
+		LendFrames: true,
+		OnFrame: func(f Frame) {
+			cp := make([]byte, len(f.Image.Pix))
+			copy(cp, f.Image.Pix)
+			got <- observed{
+				gen:     f.Gen,
+				seq:     f.Seq,
+				rect:    f.Image.Bounds(),
+				stride:  f.Image.Stride,
+				pixLen:  len(f.Image.Pix),
+				pixCap:  cap(f.Image.Pix),
+				pixPtr:  &f.Image.Pix[0],
+				imgPtr:  f.Image,
+				copyPix: cp,
+			}
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	send := func(w, h int, fill byte, seq uint64) observed {
+		t.Helper()
+		pix := bytes.Repeat([]byte{fill, fill + 1, fill + 2, 255}, w*h)
+		msg := frameMsg(1, seq, uint32(w), uint32(h), pix)
+		go func() { _, _ = b.Write(msg) }()
+		select {
+		case obs := <-got:
+			if !bytes.Equal(obs.copyPix, pix) {
+				t.Fatalf("seq %d: pixel mismatch", seq)
+			}
+			return obs
+		case <-time.After(2 * time.Second):
+			t.Fatalf("seq %d: timed out waiting for %dx%d frame", seq, w, h)
+			return observed{}
+		}
+	}
+
+	// 1. Initial 2x2 box and two 2x2 frames: second frame must reuse the same backing memory and image header.
+	if err := client.Resize(2, 2); err != nil {
+		t.Fatal(err)
+	}
+	f1 := send(2, 2, 10, 1)
+	f2 := send(2, 2, 20, 2)
+	if f1.pixPtr != f2.pixPtr || f1.imgPtr != f2.imgPtr {
+		t.Fatalf("lent 2x2 frames did not reuse memory: pix %p vs %p, img %p vs %p", f1.pixPtr, f2.pixPtr, f1.imgPtr, f2.imgPtr)
+	}
+
+	// 2. Resize to a larger 8x6 box and send a frame that grows past the 2x2 buffer.
+	if err := client.Resize(8, 6); err != nil {
+		t.Fatal(err)
+	}
+	f3 := send(8, 6, 30, 3)
+	if f3.rect != image.Rect(0, 0, 8, 6) || f3.stride != 8*4 || f3.pixLen != 8*6*4 || f3.pixCap != 8*6*4 {
+		t.Fatalf("grown frame geometry = rect %v stride %d len %d cap %d", f3.rect, f3.stride, f3.pixLen, f3.pixCap)
+	}
+
+	// 3. Smaller 3x2 frame after the larger 8x6 frame: reuses the 8x6 buffer's base address with tight len/cap/stride.
+	f4 := send(3, 2, 40, 4)
+	if f4.rect != image.Rect(0, 0, 3, 2) || f4.stride != 3*4 || f4.pixLen != 3*2*4 || f4.pixCap != 3*2*4 {
+		t.Fatalf("smaller frame geometry = rect %v stride %d len %d cap %d", f4.rect, f4.stride, f4.pixLen, f4.pixCap)
+	}
+	if f4.pixPtr != f3.pixPtr {
+		t.Fatalf("smaller frame allocated new buffer %p instead of reusing %p", f4.pixPtr, f3.pixPtr)
+	}
+
+	// 4. Shrink Resize and Stop retain the high-water buffer for subsequent frames.
+	if err := client.Resize(2, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Open("next.mp4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Resize(8, 6); err != nil {
+		t.Fatal(err)
+	}
+	f5 := send(8, 6, 50, 5)
+	if f5.pixPtr != f3.pixPtr {
+		t.Fatalf("after shrink Resize and Stop, 8x6 reallocated %p instead of reusing %p", f5.pixPtr, f3.pixPtr)
+	}
+
+	// 5. Resize up to 2048x2048 (16 MiB allowed), then send a header that fails validation
+	// (2048x2048 dimensions with a mismatched byte length n). No 16 MiB buffer growth may occur,
+	// and connection termination drops the retained frame buffer.
+	if err := client.Resize(2048, 2048); err != nil {
+		t.Fatal(err)
+	}
+	badMsg := frameMsg(1, 6, 2048, 2048, make([]byte, 32)) // header lies: 2048*2048*4 != 32
+	var memBefore, memAfter runtime.MemStats
+	runtime.ReadMemStats(&memBefore)
+	go func() { _, _ = b.Write(badMsg) }()
+	waitDead(t, client)
+	runtime.ReadMemStats(&memAfter)
+	if !errors.Is(client.Err(), ErrProtocol) {
+		t.Fatalf("client.Err() = %v, want ErrProtocol", client.Err())
+	}
+	if allocDelta := memAfter.TotalAlloc - memBefore.TotalAlloc; allocDelta > 64<<10 {
+		t.Fatalf("invalid 2048x2048 header grew memory by %d bytes before failing validation", allocDelta)
+	}
+	if client.frameBuf != nil || client.frameImg.Pix != nil {
+		t.Fatal("terminated lent-frame Client retained frameBuf")
+	}
+	select {
+	case extra := <-got:
+		t.Fatalf("invalid frame was delivered: %+v", extra)
+	default:
+	}
+}
+
+func TestOwnedConstructorsDeliverDistinctFrames(t *testing.T) {
+	constructors := []struct {
+		name string
+		make func(conn io.ReadWriteCloser, onFrame func(*image.RGBA)) *Client
+	}{
+		{
+			name: "NewClient",
+			make: func(conn io.ReadWriteCloser, onFrame func(*image.RGBA)) *Client {
+				return NewClient(conn, nil, onFrame)
+			},
+		},
+		{
+			name: "NewClientWithGen",
+			make: func(conn io.ReadWriteCloser, onFrame func(*image.RGBA)) *Client {
+				return NewClientWithGen(conn, nil, func(f Frame) { onFrame(f.Image) })
+			},
+		},
+		{
+			name: "NewClientWithKill",
+			make: func(conn io.ReadWriteCloser, onFrame func(*image.RGBA)) *Client {
+				return NewClientWithKill(conn, nil, func(f Frame) { onFrame(f.Image) }, nil)
+			},
+		},
+		{
+			name: "NewClientWithOptions_LendFramesFalse",
+			make: func(conn io.ReadWriteCloser, onFrame func(*image.RGBA)) *Client {
+				return NewClientWithOptions(conn, ClientOptions{
+					LendFrames: false,
+					OnFrame:    func(f Frame) { onFrame(f.Image) },
+				})
+			},
+		},
+	}
+
+	for _, tc := range constructors {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newFakeClientFrameConn(4, 4)
+			imgs := make(chan *image.RGBA, 2)
+			c := tc.make(conn, func(img *image.RGBA) { imgs <- img })
+			t.Cleanup(func() { _ = c.Close() })
+			if err := c.Resize(4, 4); err != nil {
+				t.Fatal(err)
+			}
+			conn.tokens <- struct{}{}
+			img1 := <-imgs
+			img1.Pix[0] = 0xaa
+
+			conn.tokens <- struct{}{}
+			img2 := <-imgs
+
+			if img1 == img2 || &img1.Pix[0] == &img2.Pix[0] {
+				t.Fatalf("%s shared memory across consecutive frames", tc.name)
+			}
+			if img1.Pix[0] != 0xaa || img2.Pix[0] == 0xaa {
+				t.Fatalf("%s overwrote earlier frame pixel: img1=%#x img2=%#x", tc.name, img1.Pix[0], img2.Pix[0])
+			}
+		})
+	}
+}
+
+func TestClientLentFrameCallbackCopyUnderRace(t *testing.T) {
+	const (
+		w      = 64
+		h      = 48
+		frames = 64
+	)
+	a, b := io.Pipe()
+	conn := &struct {
+		io.Reader
+		io.Writer
+		io.Closer
+	}{
+		Reader: a,
+		Writer: io.Discard,
+		Closer: a,
+	}
+	t.Cleanup(func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+
+	type copiedFrame struct {
+		seq uint64
+		w   int
+		h   int
+		pix []byte
+	}
+	out := make(chan copiedFrame, 8)
+	client := NewClientWithOptions(conn, ClientOptions{
+		LendFrames: true,
+		OnFrame: func(f Frame) {
+			// Copy out of the lent frame synchronously before returning; the consumer
+			// reads the copy concurrently while Client.read overwrites frameBuf with the next frame.
+			cp := make([]byte, len(f.Image.Pix))
+			copy(cp, f.Image.Pix)
+			out <- copiedFrame{
+				seq: f.Seq,
+				w:   f.Image.Bounds().Dx(),
+				h:   f.Image.Bounds().Dy(),
+				pix: cp,
+			}
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Resize(w, h); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		pix := make([]byte, w*h*4)
+		for seq := uint64(1); seq <= frames; seq++ {
+			for i := range pix {
+				pix[i] = byte(seq) + byte(i&3)
+			}
+			if _, err := b.Write(frameMsg(1, seq, w, h, pix)); err != nil {
+				return
+			}
+		}
+	}()
+
+	for wantSeq := uint64(1); wantSeq <= frames; wantSeq++ {
+		select {
+		case cf := <-out:
+			if cf.seq != wantSeq || cf.w != w || cf.h != h || len(cf.pix) != w*h*4 {
+				t.Fatalf("frame %d: got seq=%d %dx%d len=%d", wantSeq, cf.seq, cf.w, cf.h, len(cf.pix))
+			}
+			for i, v := range cf.pix {
+				if want := byte(wantSeq) + byte(i&3); v != want {
+					t.Fatalf("frame %d byte %d = %d, want %d", wantSeq, i, v, want)
+				}
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out at frame %d", wantSeq)
+		}
+	}
+}

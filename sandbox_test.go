@@ -284,6 +284,33 @@ func TestStartMediaHelperKillsOnProtocolViolationAndCapturesStderr(t *testing.T)
 	if got := helper.Stderr(); !strings.Contains(got, "worker-stderr") || strings.Contains(got, "\x1b") {
 		t.Fatalf("helper.Stderr() = %q, want control-stripped worker-stderr", got)
 	}
+
+	userKilled := make(chan struct{}, 1)
+	client2, helper2, err := StartMediaHelperWithOptions(HelperConfig{
+		Policy:     pol,
+		WorkerPath: exe,
+		WorkerArgs: []string{hostileMarker},
+		StagePath:  exe,
+	}, ClientOptions{
+		LendFrames: true,
+		OnKill: func() {
+			userKilled <- struct{}{}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = helper2.Close() }()
+	select {
+	case <-client2.Dead():
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartMediaHelperWithOptions did not terminate hostile worker")
+	}
+	select {
+	case <-userKilled:
+	case <-time.After(time.Second):
+		t.Fatal("StartMediaHelperWithOptions did not invoke caller OnKill")
+	}
 }
 
 func TestHelperTransportSupportsDeadlineAndCloseUnblocksRead(t *testing.T) {
