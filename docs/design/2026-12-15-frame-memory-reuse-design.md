@@ -1,6 +1,6 @@
 # Frame memory reuse across worker and host — design
 
-Date: 2026-12-15 · Status: worker side in progress; host API awaiting Evan's approval
+Date: 2026-12-15 · Status: worker side implemented; host API awaiting Evan's approval
 
 ## Context and goal
 
@@ -186,7 +186,13 @@ Existing constructors (`NewClient`, `NewClientWithGen`, `NewClientWithKill`, `St
 
 ## 6. Benchmarks (`pkg/mediabox`)
 
-End-to-end `pkg/mediabox` benchmark numbers at `720×1280` and `1920×1080` will be recorded here as the worker and host changes land:
+Measured on `darwin/arm64` (Apple M5 Max, `CGO_ENABLED=0`, median of 3 runs via `go -C pkg/mediabox test -bench ... -benchmem -count=3 .`). `BenchmarkServeFrame*` drives a full `Serve` tick emitting both an advancing `Status` and a `Frame` from a buffer-reusing `Decoder` into an in-memory connection sink so framing, allocation, and pixel-copy overhead are isolated from kernel socket throughput (see §1 for `*os.File` `fd 3`, pipe, and `*net.UnixConn` transport numbers):
 
-- **Worker (`Serve` frame write):** pending worker implementation commit.
-- **Host (`Client.read` owned vs lent frames):** pending host API approval and implementation.
+| Benchmark | Before (time / op) | Before (B / op, allocs / op) | After (time / op) | After (B / op, allocs / op) |
+| --- | --- | --- | --- | --- |
+| `BenchmarkServeFrame720x1280` | 123.0 µs | 3,694,707 B / 3 allocs | **0.35 µs** (`351 ns`) | **0 B / 0 allocs** |
+| `BenchmarkServeFrame1920x1080` | 250.5 µs | 8,298,617 B / 3 allocs | **0.35 µs** (`348 ns`) | **0 B / 0 allocs** |
+| `BenchmarkClientReadOwned720x1280` | 110.3 µs | 3,686,489 B / 3 allocs | *(unchanged default)* | *(unchanged default)* |
+| `BenchmarkClientReadOwned1920x1080` | 245.6 µs | 8,298,589 B / 3 allocs | *(unchanged default)* | *(unchanged default)* |
+| `BenchmarkClientReadLent720x1280` | — | — | *pending host API approval* | *pending host API approval* |
+| `BenchmarkClientReadLent1920x1080` | — | — | *pending host API approval* | *pending host API approval* |

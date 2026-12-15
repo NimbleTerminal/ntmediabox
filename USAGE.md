@@ -139,6 +139,10 @@ err := ntmediabox.Serve(ntmediabox.WorkerConn(), func(kind string) (ntmediabox.D
 })
 ```
 
+`Serve` writes directly from the `rgba` slice returned by `Decoder.Frame` and
+finishes reading it before calling the `Decoder` again, so a decoder may reuse
+one backing pixel buffer across frames.
+
 ### Host side (Go)
 
 ```go

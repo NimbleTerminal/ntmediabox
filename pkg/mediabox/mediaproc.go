@@ -139,7 +139,12 @@ type Frame struct {
 }
 
 // Decoder is one kind of media decoder running inside the confined worker process.
-// Frame returns a nil slice when there is no new frame to emit.
+//
+// Frame returns a tightly packed fw×fh RGBA slice (len == fw*fh*4, 1 <= fw <= w,
+// 1 <= fh <= h), or a nil slice when there is no new frame to emit. Serve
+// writes directly from rgba and has finished reading it before calling Frame or
+// any other Decoder method again, so a Decoder may reuse its backing buffer
+// across calls.
 type Decoder interface {
 	Load(req OpenRequest) error
 	Play() error
@@ -163,19 +168,45 @@ type Unloader interface {
 // ErrProtocol indicates a wire protocol violation.
 var ErrProtocol = errors.New("ntmediabox: protocol violation")
 
-func writeMsg(w io.Writer, typ byte, payload ...[]byte) error {
+// msgWriter writes length-prefixed wire messages using a small reused header
+// buffer so leading headers coalesce into one Write while large payload slices
+// (such as decoded RGBA pixels or render payloads) are written directly without
+// allocating or copying. A msgWriter is not safe for concurrent use without
+// external synchronization.
+type msgWriter struct {
+	hdr [128]byte
+}
+
+func (mw *msgWriter) writeMsg(w io.Writer, typ byte, payload ...[]byte) error {
 	n := 1
 	for _, p := range payload {
 		n += len(p)
 	}
-	buf := make([]byte, 5, 5+n)
-	binary.BigEndian.PutUint32(buf, uint32(n))
-	buf[4] = typ
-	for _, p := range payload {
-		buf = append(buf, p...)
+	binary.BigEndian.PutUint32(mw.hdr[:4], uint32(n))
+	mw.hdr[4] = typ
+	used := 5
+	i := 0
+	for i < len(payload) && used+len(payload[i]) <= len(mw.hdr) {
+		used += copy(mw.hdr[used:], payload[i])
+		i++
 	}
-	_, err := w.Write(buf)
-	return err
+	if _, err := w.Write(mw.hdr[:used]); err != nil {
+		return err
+	}
+	for ; i < len(payload); i++ {
+		if len(payload[i]) == 0 {
+			continue
+		}
+		if _, err := w.Write(payload[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeMsg(w io.Writer, typ byte, payload ...[]byte) error {
+	var mw msgWriter
+	return mw.writeMsg(w, typ, payload...)
 }
 
 func u64(v uint64) []byte { return binary.BigEndian.AppendUint64(nil, v) }
@@ -338,6 +369,7 @@ type Client struct {
 	err   error
 
 	wmu          sync.Mutex
+	mw           msgWriter
 	writeTimeout time.Duration
 	gen          atomic.Uint64
 	smu          sync.Mutex
@@ -424,7 +456,7 @@ func (c *Client) sendLocked(typ byte, payload ...[]byte) error {
 		_ = wd.SetWriteDeadline(time.Now().Add(timeout))
 		defer func() { _ = wd.SetWriteDeadline(time.Time{}) }()
 	}
-	if err := writeMsg(c.conn, typ, payload...); err != nil {
+	if err := c.mw.writeMsg(c.conn, typ, payload...); err != nil {
 		c.die(err)
 		return err
 	}
@@ -750,7 +782,10 @@ func parseOpen(b []byte) (uint64, OpenRequest, bool) {
 }
 
 func encodeStatus(s Status) []byte {
-	buf := make([]byte, 0, 64)
+	return appendStatus(make([]byte, 0, 64), s)
+}
+
+func appendStatus(buf []byte, s Status) []byte {
 	buf = binary.BigEndian.AppendUint64(buf, s.Gen)
 	buf = append(buf, byte(s.State))
 	buf = binary.BigEndian.AppendUint64(buf, uint64(max(s.Position, 0)))
@@ -854,6 +889,10 @@ func statusEqual(a, b Status) bool {
 // a protocol error occurs. open returns the Decoder for the kind named in the
 // client's handshake.
 func Serve(conn io.ReadWriter, open func(kind string) (Decoder, error)) error {
+	return serve(conn, open, nil)
+}
+
+func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-chan time.Time) error {
 	var head [5]byte
 	if _, err := io.ReadFull(conn, head[:]); err != nil {
 		return err
@@ -917,8 +956,14 @@ func Serve(conn io.ReadWriter, open func(kind string) (Decoder, error)) error {
 			lastErr = err.Error()
 		}
 	}
-	tick := time.NewTicker(serveInterval)
-	defer tick.Stop()
+	var mw msgWriter
+	var statusBuf []byte
+	var fhead [frameHeader]byte
+	if ticks == nil {
+		tick := time.NewTicker(serveInterval)
+		defer tick.Stop()
+		ticks = tick.C
+	}
 	for {
 		select {
 		case err := <-readErr:
@@ -998,7 +1043,7 @@ func Serve(conn io.ReadWriter, open func(kind string) (Decoder, error)) error {
 			default:
 				return ErrProtocol
 			}
-		case <-tick.C:
+		case <-ticks:
 			var s Status
 			if loaded {
 				var err error
@@ -1017,7 +1062,8 @@ func Serve(conn io.ReadWriter, open func(kind string) (Decoder, error)) error {
 			if !hasLast || !statusEqual(s, last) {
 				last = s
 				hasLast = true
-				if err := writeMsg(conn, msgStatus, encodeStatus(s)); err != nil {
+				statusBuf = appendStatus(statusBuf[:0], s)
+				if err := mw.writeMsg(conn, msgStatus, statusBuf); err != nil {
 					return err
 				}
 			}
@@ -1039,12 +1085,11 @@ func Serve(conn io.ReadWriter, open func(kind string) (Decoder, error)) error {
 				continue
 			}
 			seq++
-			var fhead [frameHeader]byte
 			binary.BigEndian.PutUint64(fhead[0:8], gen)
 			binary.BigEndian.PutUint64(fhead[8:16], seq)
 			binary.BigEndian.PutUint32(fhead[16:20], uint32(fw))
 			binary.BigEndian.PutUint32(fhead[20:24], uint32(fh))
-			if err := writeMsg(conn, msgFrame, fhead[:], rgba); err != nil {
+			if err := mw.writeMsg(conn, msgFrame, fhead[:], rgba); err != nil {
 				return err
 			}
 		}

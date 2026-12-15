@@ -67,6 +67,8 @@ type Status = mediabox.Status
 type Frame = mediabox.Frame
 
 // Decoder is one kind of media decoder running inside the confined worker process.
+// Serve has finished reading the rgba slice returned by Frame before calling
+// the Decoder again, so a Decoder may reuse its frame buffer across calls.
 type Decoder = mediabox.Decoder
 
 // Unloader is an optional interface a Decoder may implement to release media on Stop.

@@ -134,6 +134,7 @@ type RenderClient struct {
 	conn   io.ReadWriteCloser
 	onKill func()
 	turn   chan struct{} // holds one token; a Do owns the connection while it holds it
+	mw     msgWriter     // owned by whoever holds the turn token
 	once   sync.Once
 	closed atomic.Bool
 	errMu  sync.Mutex
@@ -233,7 +234,7 @@ func (c *RenderClient) Do(ctx context.Context, req RenderRequest) (RenderRespons
 	}
 	done := make(chan result, 1)
 	go func() {
-		if err := writeRenderReq(c.conn, req); err != nil {
+		if err := c.mw.writeRenderReq(c.conn, req); err != nil {
 			done <- result{err: err}
 			return
 		}
@@ -309,7 +310,7 @@ func checkRenderResp(req RenderRequest, resp RenderResponse) error {
 	return nil
 }
 
-func writeRenderReq(w io.Writer, req RenderRequest) error {
+func (mw *msgWriter) writeRenderReq(w io.Writer, req RenderRequest) error {
 	hdr := make([]byte, 0, 2+len(req.Kind)+2+len(req.Name)+renderReqFixed)
 	hdr = appendStr(hdr, req.Kind, maxNameLen)
 	hdr = appendStr(hdr, req.Name, maxNameLen)
@@ -324,7 +325,7 @@ func writeRenderReq(w io.Writer, req RenderRequest) error {
 	hdr = binary.BigEndian.AppendUint32(hdr, req.Flags)
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(len(req.Meta)))
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(len(req.Data)))
-	return writeMsg(w, msgRenderReq, hdr, req.Meta, req.Data)
+	return mw.writeMsg(w, msgRenderReq, hdr, req.Meta, req.Data)
 }
 
 func readRenderReq(r io.Reader) (RenderRequest, error) {
@@ -423,6 +424,11 @@ func readRenderReq(r io.Reader) (RenderRequest, error) {
 }
 
 func writeRenderResp(w io.Writer, resp RenderResponse) error {
+	var mw msgWriter
+	return mw.writeRenderResp(w, resp)
+}
+
+func (mw *msgWriter) writeRenderResp(w io.Writer, resp RenderResponse) error {
 	errStr := truncateUTF8(resp.Err, maxErrLen)
 	meta := resp.Meta
 	if len(meta) > MaxRenderMetaBytes {
@@ -456,7 +462,7 @@ func writeRenderResp(w io.Writer, resp RenderResponse) error {
 	binary.BigEndian.PutUint16(hdr[33:35], uint16(len(errStr)))
 	binary.BigEndian.PutUint32(hdr[35:39], uint32(len(meta)))
 
-	return writeMsg(w, msgRenderResp, hdr[:], []byte(errStr), meta, pix)
+	return mw.writeMsg(w, msgRenderResp, hdr[:], []byte(errStr), meta, pix)
 }
 
 func readRenderResp(r io.Reader, maxW, maxH, maxPixels int) (RenderResponse, error) {
@@ -552,6 +558,7 @@ func readRenderResp(r io.Reader, maxW, maxH, maxPixels int) (RenderResponse, err
 // host as an error response with Ended=true.
 func ServeRender(conn io.ReadWriter, h RenderHandler) error {
 	defer func() { _ = h.Close() }()
+	var mw msgWriter
 	for {
 		req, err := readRenderReq(conn)
 		if err != nil {
@@ -564,7 +571,7 @@ func ServeRender(conn io.ReadWriter, h RenderHandler) error {
 		if err := checkRenderResp(req, resp); err != nil {
 			resp = RenderResponse{Err: err.Error(), Ended: resp.Ended}
 		}
-		if err := writeRenderResp(conn, resp); err != nil {
+		if err := mw.writeRenderResp(conn, resp); err != nil {
 			return err
 		}
 		if resp.Ended {
