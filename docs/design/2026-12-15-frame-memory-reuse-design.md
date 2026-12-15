@@ -1,6 +1,6 @@
 # Frame memory reuse across worker and host — design
 
-Date: 2026-12-15 · Status: worker side implemented; host API awaiting Evan's approval
+Date: 2026-12-15 · Status: approved 2026-12-15 (Evan); implemented
 
 ## Context and goal
 
@@ -74,11 +74,11 @@ Note on Go escape analysis: passing a stack-allocated header slice (`var hdr [12
 
 Because `Serve` now writes straight from the `rgba` slice returned by `Decoder.Frame(w, h)`, `Serve` finishes reading `rgba` before `conn.Write` returns on that tick and never retains or mutates `rgba`.
 
-`Decoder.Frame` (and `USAGE.md` §2) will document this guarantee explicitly: `Serve` has finished reading `rgba` before calling `Frame` or any other `Decoder` method again, so a `Decoder` may reuse or overwrite the backing buffer on the next call.
+`Decoder.Frame` (and `USAGE.md` §2) documents this guarantee explicitly: `Serve` has finished reading `rgba` before calling `Frame` or any other `Decoder` method again, so a `Decoder` may reuse or overwrite the backing buffer on the next call.
 
 ---
 
-## 3. Host API (awaiting approval before implementation)
+## 3. Host API
 
 ### Lent frames vs returned frames (`Recycle`)
 
@@ -152,7 +152,7 @@ func NewClientWithOptions(conn io.ReadWriteCloser, opts ClientOptions) *Client
 func StartMediaHelperWithOptions(cfg HelperConfig, opts ClientOptions) (*Client, *Helper, error)
 ```
 
-Existing constructors (`NewClient`, `NewClientWithGen`, `NewClientWithKill`, `StartMediaHelper`) keep `LendFrames: false` with no change in behavior; their doc comments and `USAGE.md` will state explicitly that `onFrame` owns the delivered `*image.RGBA`.
+Existing constructors (`NewClient`, `NewClientWithGen`, `NewClientWithKill`, `StartMediaHelper`) keep `LendFrames: false` with no change in behavior; their doc comments and `USAGE.md` state explicitly that `onFrame` owns the delivered `*image.RGBA`.
 
 ### Steady-state zero-allocation detail and `ntcamera` / audio fit
 
@@ -169,8 +169,8 @@ Existing constructors (`NewClient`, `NewClientWithGen`, `NewClientWithKill`, `St
   2. `1 <= w <= uint32(maxW)` and `1 <= h <= uint32(maxH)`
   3. `uint64(n) == 1 + frameHeader + uint64(w)*uint64(h)*4`
 - On a protocol violation, `Client.read` terminates with `ErrProtocol` without touching `c.frameBuf`. `c.frameBuf` only ever grows to a validated `w*h*4 <= maxW*maxH*4 <= 64 MiB`.
-- `FuzzClientRead` and the hostile-peer tests will run against both owned-frame and lent-frame clients.
-- `SECURITY.md` line 55 (rendered by `renderMediaBounds` in `securitydoc_test.go`) currently states `"checked before image.NewRGBA"`. When the host change lands, `renderMediaBounds` will be updated to `"checked before pixel memory is allocated or grown"` and `SECURITY.md` regenerated with `task security-doc`.
+- `FuzzClientRead` and the hostile-peer tests run against both owned-frame and lent-frame clients.
+- `SECURITY.md` line 55 (rendered by `renderMediaBounds` in `securitydoc_test.go`) is updated from `"checked before image.NewRGBA"` to `"checked before pixel memory is allocated or grown"` and regenerated with `task security-doc`.
 
 ---
 
@@ -192,7 +192,7 @@ Measured on `darwin/arm64` (Apple M5 Max, `CGO_ENABLED=0`, median of 3 runs via 
 | --- | --- | --- | --- | --- |
 | `BenchmarkServeFrame720x1280` | 123.0 µs | 3,694,707 B / 3 allocs | **0.35 µs** (`351 ns`) | **0 B / 0 allocs** |
 | `BenchmarkServeFrame1920x1080` | 250.5 µs | 8,298,617 B / 3 allocs | **0.35 µs** (`348 ns`) | **0 B / 0 allocs** |
-| `BenchmarkClientReadOwned720x1280` | 110.3 µs | 3,686,489 B / 3 allocs | *(unchanged default)* | *(unchanged default)* |
-| `BenchmarkClientReadOwned1920x1080` | 245.6 µs | 8,298,589 B / 3 allocs | *(unchanged default)* | *(unchanged default)* |
-| `BenchmarkClientReadLent720x1280` | — | — | *pending host API approval* | *pending host API approval* |
-| `BenchmarkClientReadLent1920x1080` | — | — | *pending host API approval* | *pending host API approval* |
+| `BenchmarkClientReadOwned720x1280` | 110.3 µs | 3,686,489 B / 3 allocs | 118.4 µs | 3,686,476 B / 2 allocs |
+| `BenchmarkClientReadOwned1920x1080` | 245.6 µs | 8,298,589 B / 3 allocs | 243.8 µs | 8,298,571 B / 2 allocs |
+| `BenchmarkClientReadLent720x1280` | *(n/a — owned only)* | *(3,686,489 B / 3 allocs)* | **53.1 µs** | **0 B / 0 allocs** |
+| `BenchmarkClientReadLent1920x1080` | *(n/a — owned only)* | *(8,298,589 B / 3 allocs)* | **125.7 µs** | **0 B / 0 allocs** |

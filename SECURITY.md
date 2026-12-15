@@ -52,7 +52,7 @@ framing (`length == 1 + len(payload)`).
 | --- | --- | --- |
 | Control message size | `MaxControlBytes = 32768` | `1 <= n <= MaxControlBytes` on every non-frame message |
 | Video frame dimensions | `MaxFrameSide = 4096` | `1 <= w <= maxW <= MaxFrameSide` and `1 <= h <= maxH <= MaxFrameSide`, where `maxW`/`maxH` are the largest sizes the host has requested |
-| Video frame byte length | `FrameHeaderBytes = 24` | `uint64(n) == 1 + 24 + uint64(w)*uint64(h)*4`, checked before `image.NewRGBA` |
+| Video frame byte length | `FrameHeaderBytes = 24` | `uint64(n) == 1 + 24 + uint64(w)*uint64(h)*4`, checked before pixel memory is allocated or grown |
 | Filename / kind length | `MaxNameBytes = 255` | Bare filename only: no `/`, `\`, `:`, `.`, `..`, leading `-`, or control characters |
 | Sidecar captions per open | `MaxCaptions = 16` | Larger counts and trailing unparsed bytes are rejected |
 | Caption tracks per status | `MaxTracks = 32` | Larger counts and trailing unparsed bytes are rejected |
@@ -143,8 +143,8 @@ When modifying `ntmediabox`, verify every item below:
 - [ ] **Standalone `pkg/mediabox`:** `nimbleterminal.dev/ntmediabox/pkg/mediabox`
       depends only on the Go standard library (`CGO_ENABLED=0`) under its MIT
       license.
-- [ ] **Hostile helper output:** Never allocate a slice or `image.RGBA` from a
-      worker-supplied length or `w, h` pair until all bounds and exact
+- [ ] **Hostile helper output:** Never allocate or grow a slice or `image.RGBA`
+      from a worker-supplied length or `w, h` pair until all bounds and exact
       `uint64` byte-count equations are verified.
 - [ ] **Worker-side self-checks:** `Serve` and `ServeRender` must keep turning
       out-of-bounds decoder or handler output into a reported error, so an

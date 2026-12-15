@@ -37,7 +37,7 @@ func renderMediaBounds() string {
 		{"Video frame dimensions", fmt.Sprintf("`MaxFrameSide = %d`", mediabox.MaxFrameSide),
 			"`1 <= w <= maxW <= MaxFrameSide` and `1 <= h <= maxH <= MaxFrameSide`, where `maxW`/`maxH` are the largest sizes the host has requested"},
 		{"Video frame byte length", fmt.Sprintf("`FrameHeaderBytes = %d`", mediabox.FrameHeaderBytes),
-			fmt.Sprintf("`uint64(n) == 1 + %d + uint64(w)*uint64(h)*4`, checked before `image.NewRGBA`", mediabox.FrameHeaderBytes)},
+			fmt.Sprintf("`uint64(n) == 1 + %d + uint64(w)*uint64(h)*4`, checked before pixel memory is allocated or grown", mediabox.FrameHeaderBytes)},
 		{"Filename / kind length", fmt.Sprintf("`MaxNameBytes = %d`", mediabox.MaxNameBytes),
 			"Bare filename only: no `/`, `\\`, `:`, `.`, `..`, leading `-`, or control characters"},
 		{"Sidecar captions per open", fmt.Sprintf("`MaxCaptions = %d`", mediabox.MaxCaptions),

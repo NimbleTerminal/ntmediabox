@@ -156,7 +156,8 @@ client, helper, err := ntmediabox.StartMediaHelper(
 		// Compare st.Gen against client.Gen() to ignore stale statuses.
 	},
 	func(fr ntmediabox.Frame) {
-		// fr.Image is a bounds-checked *image.RGBA; fr.Gen is the active generation.
+		// fr.Image is a fresh, bounds-checked *image.RGBA owned by this callback;
+		// fr.Gen is the active generation.
 	},
 )
 if err != nil {
@@ -190,6 +191,34 @@ if err := client.OpenMedia(ntmediabox.OpenRequest{
 }); err != nil {
 	return err
 }
+```
+
+#### Reusing one frame buffer on the host (`LendFrames`)
+
+`StartMediaHelper`, `NewClient`, `NewClientWithGen`, and `NewClientWithKill`
+allocate a fresh `*image.RGBA` for every frame so the `onFrame` callback owns
+the image and may keep it after returning. Callers that consume or copy pixels
+synchronously inside `OnFrame` can eliminate per-frame allocations on the host
+by passing `LendFrames: true` to `StartMediaHelperWithOptions` (or
+`NewClientWithOptions`):
+
+```go
+client, helper, err := ntmediabox.StartMediaHelperWithOptions(
+	ntmediabox.HelperConfig{
+		Policy:     ntmediabox.DefaultPolicy(workerBin, stagedMediaDir),
+		WorkerPath: workerBin,
+	},
+	ntmediabox.ClientOptions{
+		LendFrames: true,
+		OnStatus:   onStatus,
+		OnFrame: func(fr ntmediabox.Frame) {
+			// fr.Image and fr.Image.Pix are borrowed and valid only until
+			// OnFrame returns; copy fr.Image.Pix into caller-owned memory if
+			// the pixels are needed later.
+			copyIntoSlot(fr.Image.Bounds(), fr.Image.Pix)
+		},
+	},
+)
 ```
 
 ---
