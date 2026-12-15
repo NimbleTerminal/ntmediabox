@@ -121,8 +121,12 @@ type ClientOptions struct {
 	// before returning.
 	OnFrame func(Frame)
 
-	// OnKill is invoked at most once when Close is called or when the
-	// connection terminates due to EOF, I/O error, or protocol violation.
+	// OnKill is invoked at most once when Close is called, when an outbound
+	// command write fails, or when the reader encounters EOF, an I/O error, or
+	// a protocol violation. Unlike OnStatus and OnFrame, OnKill runs on
+	// whichever goroutine first terminates the client (potentially concurrently
+	// with OnStatus or OnFrame) and must not wait on Dead() or call Close or
+	// command methods on the Client (Err and Gen are safe).
 	OnKill func()
 
 	// LendFrames opts into reusing a single pixel buffer and image.RGBA
@@ -133,7 +137,9 @@ type ClientOptions struct {
 }
 
 // NewClientWithOptions starts reading from conn with the behavior configured
-// by opts. The callbacks run on the reader goroutine and must not block.
+// by opts. opts.OnStatus and opts.OnFrame are serialized on the reader
+// goroutine and must not block; see ClientOptions.OnKill for OnKill
+// concurrency and reentrancy rules.
 // Frame ownership is governed by opts.LendFrames; see ClientOptions.
 func NewClientWithOptions(conn io.ReadWriteCloser, opts ClientOptions) *Client
 ```
@@ -178,6 +184,7 @@ Existing constructors (`NewClient`, `NewClientWithGen`, `NewClientWithKill`, `St
 
 `c.frameBuf` and `c.frameImg` are touched only by `Client.read`'s goroutine (no mutex):
 
+- **Buffer growth:** when a validated frame requires more than `cap(c.frameBuf)`, `Client.read` clears `c.frameImg = image.RGBA{}` and `c.frameBuf = nil` before calling `make([]byte, need)` so a peer stalling mid-frame cannot keep both the previous buffer and the new buffer reachable at once (capping retained pixel memory at 64 MiB, never 128 MiB).
 - **`Resize` to a smaller box:** retains `c.frameBuf`. Frames at the earlier `(maxW, maxH)` may still be in flight (`TestFrameSizeAcrossResize`), and interactive resizing or orientation flips (`720×1280` ↔ `1280×720`) should not reallocate frame buffers.
 - **`Stop` (`msgClose`):** retains `c.frameBuf`. `Stop` keeps the worker alive for a subsequent `Open` on the same `Client`, and frames from the prior generation may still arrive before `msgClose` is processed.
 - **`Close` (or EOF, I/O error, or `ErrProtocol`):** releases `c.frameBuf`. `Client.read` clears `c.frameBuf = nil` and `c.frameImg = image.RGBA{}` in its `defer` when exiting, so a closed `*Client` retained to inspect `Dead()` or `Err()` does not hold up to 64 MiB of pixel memory.

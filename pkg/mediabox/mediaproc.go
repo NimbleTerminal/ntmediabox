@@ -400,8 +400,17 @@ type ClientOptions struct {
 	// before returning.
 	OnFrame func(Frame)
 
-	// OnKill is invoked at most once when Close is called or when the
-	// connection terminates due to EOF, I/O error, or protocol violation.
+	// OnKill is invoked at most once when Close is called, when an outbound
+	// command write fails, or when the reader encounters EOF, an I/O error, or
+	// a protocol violation. Unlike OnStatus and OnFrame, OnKill runs on
+	// whichever goroutine first terminates the client, so it may execute
+	// concurrently with an in-flight OnStatus or OnFrame callback on the
+	// reader goroutine.
+	//
+	// OnKill runs inside the client's shutdown sync.Once before Dead() is
+	// closed (and while the write lock is held if triggered by a write error),
+	// so it must not wait on Dead() or call Close or any command method on
+	// the Client (Err and Gen are safe).
 	OnKill func()
 
 	// LendFrames opts into reusing a single pixel buffer and image.RGBA
@@ -439,10 +448,14 @@ func NewClientWithGen(conn io.ReadWriteCloser, onStatus func(Status), onFrame fu
 
 // NewClientWithKill starts reading from conn, delivers each decoded frame with
 // the worker's active command generation, and invokes onKill when Close is
-// called or when the connection terminates due to EOF, I/O error, or protocol
-// violation. The callbacks run on the reader goroutine and must not block.
-// Each frame is delivered in a fresh *image.RGBA owned by the onFrame callback,
-// which may retain Frame.Image after returning.
+// called, when an outbound command write fails, or when the reader terminates
+// due to EOF, I/O error, or protocol violation. onStatus and onFrame are
+// serialized on the reader goroutine and must not block; onKill runs on
+// whichever goroutine first terminates the client (potentially concurrently
+// with onStatus or onFrame) and must not wait on Dead() or call Close or
+// command methods on the Client (see ClientOptions.OnKill). Each frame is
+// delivered in a fresh *image.RGBA owned by the onFrame callback, which may
+// retain Frame.Image after returning.
 func NewClientWithKill(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(Frame), onKill func()) *Client {
 	return NewClientWithOptions(conn, ClientOptions{
 		OnStatus: onStatus,
@@ -452,7 +465,10 @@ func NewClientWithKill(conn io.ReadWriteCloser, onStatus func(Status), onFrame f
 }
 
 // NewClientWithOptions starts reading from conn with the behavior configured
-// by opts. The callbacks run on the reader goroutine and must not block.
+// by opts. opts.OnStatus and opts.OnFrame are serialized on the reader
+// goroutine and must not block; opts.OnKill runs on whichever goroutine first
+// terminates the client (potentially concurrently with OnStatus or OnFrame) and
+// is subject to the reentrancy rules documented on ClientOptions.OnKill.
 //
 // When opts.LendFrames is false (the default), each frame is allocated in a
 // fresh *image.RGBA owned by opts.OnFrame. When opts.LendFrames is true,
@@ -727,6 +743,8 @@ func (c *Client) read() {
 			if c.lendFrames {
 				need := int(w) * int(h) * 4
 				if cap(c.frameBuf) < need {
+					c.frameImg = image.RGBA{}
+					c.frameBuf = nil
 					c.frameBuf = make([]byte, need)
 				}
 				pix := c.frameBuf[:need:need]

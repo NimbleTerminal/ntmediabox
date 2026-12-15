@@ -101,16 +101,23 @@ func NewClientWithGen(conn io.ReadWriteCloser, onStatus func(Status), onFrame fu
 
 // NewClientWithKill starts reading from conn, delivers each decoded frame with
 // the worker's active command generation, and invokes onKill when Close is
-// called or when the connection terminates due to EOF, I/O error, or protocol
-// violation. The callbacks run on the reader goroutine and must not block.
-// Each frame is delivered in a fresh *image.RGBA owned by the onFrame callback,
-// which may retain Frame.Image after returning.
+// called, when an outbound command write fails, or when the reader terminates
+// due to EOF, I/O error, or protocol violation. onStatus and onFrame are
+// serialized on the reader goroutine and must not block; onKill runs on
+// whichever goroutine first terminates the client (potentially concurrently
+// with onStatus or onFrame) and must not wait on Dead() or call Close or
+// command methods on the Client (see ClientOptions.OnKill). Each frame is
+// delivered in a fresh *image.RGBA owned by the onFrame callback, which may
+// retain Frame.Image after returning.
 func NewClientWithKill(conn io.ReadWriteCloser, onStatus func(Status), onFrame func(Frame), onKill func()) *Client {
 	return mediabox.NewClientWithKill(conn, onStatus, onFrame, onKill)
 }
 
 // NewClientWithOptions starts reading from conn with the behavior configured
-// by opts. The callbacks run on the reader goroutine and must not block.
+// by opts. opts.OnStatus and opts.OnFrame are serialized on the reader
+// goroutine and must not block; opts.OnKill runs on whichever goroutine first
+// terminates the client (potentially concurrently with OnStatus or OnFrame) and
+// is subject to the reentrancy rules documented on ClientOptions.OnKill.
 //
 // When opts.LendFrames is false (the default), each frame is allocated in a
 // fresh *image.RGBA owned by opts.OnFrame. When opts.LendFrames is true,
@@ -121,9 +128,11 @@ func NewClientWithOptions(conn io.ReadWriteCloser, opts ClientOptions) *Client {
 }
 
 // StartMediaHelper starts a confined worker process via StartHelper and returns
-// a Client wired to kill and reap the worker when closed or when a protocol
-// violation or EOF occurs. Each frame is delivered in a fresh *image.RGBA owned
-// by the onFrame callback, which may retain Frame.Image after returning.
+// a Client wired to kill and reap the worker when closed, when an outbound
+// command write fails, or when a protocol violation or EOF occurs. onStatus and
+// onFrame are serialized on the reader goroutine and must not block. Each frame
+// is delivered in a fresh *image.RGBA owned by the onFrame callback, which may
+// retain Frame.Image after returning.
 func StartMediaHelper(cfg HelperConfig, onStatus func(Status), onFrame func(Frame)) (*Client, *Helper, error) {
 	return StartMediaHelperWithOptions(cfg, ClientOptions{
 		OnStatus: onStatus,
@@ -133,8 +142,15 @@ func StartMediaHelper(cfg HelperConfig, onStatus func(Status), onFrame func(Fram
 
 // StartMediaHelperWithOptions starts a confined worker process via StartHelper
 // and returns a Client configured by opts and wired to kill and reap the
-// worker (before invoking opts.OnKill, if non-nil) when closed or when a
-// protocol violation, I/O error, or EOF occurs.
+// worker (before invoking opts.OnKill, if non-nil) when closed, when an
+// outbound command write fails, or when a protocol violation, I/O error, or EOF
+// occurs.
+//
+// opts.OnStatus and opts.OnFrame are serialized on the reader goroutine and
+// must not block. opts.OnKill runs on whichever goroutine first terminates the
+// client (potentially concurrently with OnStatus or OnFrame) and must not wait
+// on Dead() or call Close or command methods on the Client (see
+// ClientOptions.OnKill).
 //
 // When opts.LendFrames is false (the default), opts.OnFrame owns Frame.Image.
 // When opts.LendFrames is true, Frame.Image and Frame.Image.Pix are valid only

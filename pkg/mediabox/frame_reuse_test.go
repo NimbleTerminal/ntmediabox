@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 )
 
 // reusingDecoder simulates a worker decoder (such as ntcamera's) that decodes
@@ -744,5 +745,72 @@ func TestClientLentFrameCallbackCopyUnderRace(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("timed out at frame %d", wantSeq)
 		}
+	}
+}
+
+func TestClientLentFrameGrowthDropsPreviousBufferWhileStalled(t *testing.T) {
+	a, b := io.Pipe()
+	conn := &struct {
+		io.Reader
+		io.Writer
+		io.Closer
+	}{
+		Reader: a,
+		Writer: io.Discard,
+		Closer: a,
+	}
+	t.Cleanup(func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+
+	var prevBuf weak.Pointer[byte]
+	delivered := make(chan struct{}, 1)
+	client := NewClientWithOptions(conn, ClientOptions{
+		LendFrames: true,
+		OnFrame: func(f Frame) {
+			prevBuf = weak.Make(&f.Image.Pix[0])
+			delivered <- struct{}{}
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Resize(1024, 512); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deliver an initial 512x512 (1 MiB) frame so client.frameBuf and client.frameImg reference it.
+	func() {
+		first := frameMsg(1, 1, 512, 512, make([]byte, 512*512*4))
+		if _, err := b.Write(first); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	<-delivered
+
+	// Now send a valid larger 1024x512 (2 MiB) frame header plus 4 pixel bytes and stall.
+	// Because io.Pipe.Write is synchronous, once b.Write returns, Client.read has already
+	// allocated the 2 MiB buffer and is blocked inside io.ReadFull waiting for the rest.
+	var partial bytes.Buffer
+	const largerBytes = 1024 * 512 * 4
+	_ = binary.Write(&partial, binary.BigEndian, uint32(1+frameHeader+largerBytes))
+	partial.WriteByte(msgFrame)
+	_ = binary.Write(&partial, binary.BigEndian, uint64(1))    // gen
+	_ = binary.Write(&partial, binary.BigEndian, uint64(2))    // seq
+	_ = binary.Write(&partial, binary.BigEndian, uint32(1024)) // w
+	_ = binary.Write(&partial, binary.BigEndian, uint32(512))  // h
+	partial.Write([]byte{1, 2, 3, 4})
+	if _, err := b.Write(partial.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	// While stalled mid-frame on the 2 MiB read, the previous 1 MiB buffer must not remain reachable.
+	for range 4 {
+		runtime.GC()
+		if prevBuf.Value() == nil {
+			break
+		}
+	}
+	if prevBuf.Value() != nil {
+		t.Fatal("previous lent-frame buffer remained reachable while stalled reading a larger frame")
 	}
 }
