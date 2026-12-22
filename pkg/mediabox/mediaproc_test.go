@@ -694,6 +694,8 @@ func FuzzClientRead(f *testing.F) {
 	})
 	statusMsg := append([]byte{0, 0, 0, byte(1 + len(statusBody)), msgStatus}, statusBody...)
 	f.Add(statusMsg)
+	f.Add(append(ackMsg(1, 40), ackMsg(1, 100)...))
+	f.Add(ackMsg(2, 1))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, lend := range []bool{false, true} {
 			a, b := net.Pipe()
@@ -729,6 +731,11 @@ func FuzzClientRead(f *testing.F) {
 				}
 			}()
 			_ = c.Resize(8, 8)
+			s, err := c.OpenStream(StreamRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = s.Write(context.Background(), make([]byte, 100))
 			go func() {
 				_, _ = b.Write(data)
 				_ = b.Close()
@@ -737,6 +744,11 @@ func FuzzClientRead(f *testing.F) {
 			case <-c.Dead():
 			case <-time.After(50 * time.Millisecond):
 			}
+			c.smu.Lock()
+			if s.acked > s.sent {
+				t.Fatalf("acknowledged %d of %d bytes", s.acked, s.sent)
+			}
+			c.smu.Unlock()
 			_ = a.Close()
 			_ = b.Close()
 		}
@@ -846,8 +858,18 @@ func FuzzServeRead(f *testing.F) {
 	_ = writeMsg(&stream, msgPause, nil)
 	_ = writeMsg(&stream, msgClose, u64(2))
 	f.Add(stream.Bytes())
+	stream.Reset()
+	_ = writeMsg(&stream, msgHello, []byte("video"))
+	for _, m := range [][]byte{
+		openStreamMsg(3), streamMsg(msgStreamData, 3, 1, 2, 3), openStreamMsg(4),
+		streamMsg(msgStreamData, 3, 4), streamMsg(msgStreamData, 4, 5), streamMsg(msgStreamEnd, 4),
+	} {
+		stream.Write(m)
+	}
+	f.Add(stream.Bytes())
 	f.Fuzz(func(t *testing.T, data []byte) {
-		d := &fakeDecoder{}
+		d := newStreamDecoder()
+		d.drain = true
 		conn := rwBuffer{Reader: bytes.NewReader(data), Writer: io.Discard}
 		_ = Serve(conn, func(kind string) (Decoder, error) {
 			if kind != "video" {

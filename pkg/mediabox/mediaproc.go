@@ -67,6 +67,14 @@ const (
 	msgCaptionOverlay
 )
 
+// Byte-stream messages (stream.go). Types 12 to 14 are reserved.
+const (
+	msgOpenStream = iota + 15
+	msgStreamData
+	msgStreamEnd
+	msgStreamAck
+)
+
 // OpenRequest bit flags on the wire.
 const (
 	openFlagAutoplay       = 1 << 0
@@ -378,6 +386,11 @@ type Client struct {
 	smu          sync.Mutex
 	maxW         int // largest width requested since start; in-flight frames may be smaller, never larger
 	maxH         int // largest height requested since start
+
+	// Guarded by smu; replaced only while wmu is held too.
+	stream      *Stream  // current, or nil
+	pastStreams []uint64 // generations of replaced streams, oldest first
+	forgotten   uint64   // generations up to here have left pastStreams
 }
 
 // ClientOptions configures a host-side streaming media Client.
@@ -603,6 +616,7 @@ func (c *Client) OpenMedia(req OpenRequest) error {
 		}
 	}
 	_, err := c.sendGen(msgOpen, func(gen uint64) []byte {
+		c.replaceStream(nil)
 		return encodeOpen(gen, req)
 	})
 	return err
@@ -670,6 +684,7 @@ func (c *Client) Resize(w, h int) error {
 // Stop releases the active media but keeps the worker alive for the next Open.
 func (c *Client) Stop() error {
 	_, err := c.sendGen(msgClose, func(gen uint64) []byte {
+		c.replaceStream(nil)
 		return u64(gen)
 	})
 	return err
@@ -770,6 +785,20 @@ func (c *Client) read() {
 			}
 			if c.onFrameGen != nil {
 				c.onFrameGen(Frame{Gen: gen, Seq: seq, Image: img})
+			}
+		case typ == msgStreamAck:
+			var body [16]byte
+			if n != 1+uint32(len(body)) {
+				readErr = ErrProtocol
+				return
+			}
+			if _, err := io.ReadFull(c.conn, body[:]); err != nil {
+				readErr = err
+				return
+			}
+			if !c.ackStream(binary.BigEndian.Uint64(body[:8]), binary.BigEndian.Uint64(body[8:])) {
+				readErr = ErrProtocol
+				return
 			}
 		default:
 			readErr = ErrProtocol
@@ -1012,8 +1041,10 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 	defer func() { _ = d.Close() }()
 
 	type command struct {
-		typ  byte
-		body []byte
+		typ    byte
+		body   []byte
+		stream *workerStream // msgOpenStream
+		req    StreamRequest
 	}
 	commands := make(chan command, 16)
 	readErr := make(chan error, 1)
@@ -1021,6 +1052,9 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 	defer close(done)
 	go func() {
 		var rhead [5]byte
+		// Media goes straight to the stream, not through the command loop: a
+		// decoder that is slow to load must not make the host's writes wait.
+		var incoming *workerStream
 		for {
 			if _, err := io.ReadFull(conn, rhead[:]); err != nil {
 				readErr <- err
@@ -1036,10 +1070,29 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 				readErr <- err
 				return
 			}
+			cmd := command{typ: rhead[4], body: body}
+			switch cmd.typ {
+			case msgStreamData, msgStreamEnd:
+				if !incoming.receive(cmd.typ, body) {
+					readErr <- ErrProtocol
+					return
+				}
+				continue
+			case msgOpenStream:
+				g, req, ok := parseOpenStream(body)
+				if !ok {
+					readErr <- ErrProtocol
+					return
+				}
+				incoming = newWorkerStream(g)
+				cmd.stream, cmd.req = incoming, req
+			case msgOpen, msgClose:
+				incoming = nil
+			}
 			select {
 			case <-done:
 				return
-			case commands <- command{rhead[4], body}:
+			case commands <- cmd:
 			}
 		}
 	}()
@@ -1048,6 +1101,8 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 	loaded := false
 	var gen uint64
 	var seq uint64
+	var stream *workerStream
+	defer func() { stream.close() }() // before d.Close, which may wait for its reader
 	var last Status
 	hasLast := false
 	lastErr := ""
@@ -1055,6 +1110,14 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 		if err != nil {
 			lastErr = err.Error()
 		}
+	}
+	unload := func() {
+		if u, ok := d.(Unloader); ok {
+			fail(u.Unload())
+		} else {
+			fail(d.Pause())
+		}
+		loaded = false
 	}
 	var mw msgWriter
 	var statusBuf []byte
@@ -1078,6 +1141,8 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 				gen = g
 				lastErr = ""
 				hasLast = false
+				stream.close()
+				stream = nil
 				fail(d.Load(req))
 				loaded = true
 			case msgPlay:
@@ -1134,16 +1199,39 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 				gen = binary.BigEndian.Uint64(c.body[:8])
 				lastErr = ""
 				hasLast = false
-				if u, ok := d.(Unloader); ok {
-					fail(u.Unload())
+				stream.close()
+				stream = nil
+				unload()
+			case msgOpenStream:
+				gen = c.stream.gen
+				lastErr = ""
+				hasLast = false
+				stream.close()
+				stream = c.stream
+				if sd, ok := d.(StreamDecoder); ok {
+					fail(sd.LoadStream(c.req, stream))
+					loaded = true
 				} else {
-					fail(d.Pause())
+					unload()
+					fail(errNoStreams)
 				}
-				loaded = false
+				if lastErr != "" {
+					stream.close() // what still arrives is dropped
+				}
 			default:
 				return ErrProtocol
 			}
 		case <-ticks:
+			if stream != nil {
+				if n, news := stream.acknowledge(); news {
+					var ack [16]byte
+					binary.BigEndian.PutUint64(ack[:8], stream.gen)
+					binary.BigEndian.PutUint64(ack[8:], n)
+					if err := mw.writeMsg(conn, msgStreamAck, ack[:]); err != nil {
+						return err
+					}
+				}
+			}
 			var s Status
 			if loaded {
 				var err error
