@@ -33,6 +33,8 @@ const (
 	MaxCaptionTextBytes = mediabox.MaxCaptionTextBytes
 	MaxTrackFieldBytes  = mediabox.MaxTrackFieldBytes
 	MaxNameBytes        = mediabox.MaxNameBytes
+	MaxStreamChunkBytes = mediabox.MaxStreamChunkBytes
+	StreamWindowBytes   = mediabox.StreamWindowBytes
 )
 
 // State is what a media decoder is doing.
@@ -74,6 +76,16 @@ type Decoder = mediabox.Decoder
 // Unloader is an optional interface a Decoder may implement to release media on Stop.
 type Unloader = mediabox.Unloader
 
+// StreamRequest configures a byte stream (Client.OpenStream).
+type StreamRequest = mediabox.StreamRequest
+
+// Stream is the host's end of a byte stream.
+type Stream = mediabox.Stream
+
+// StreamDecoder is an optional interface for a Decoder that can play bytes as
+// they arrive instead of a file.
+type StreamDecoder = mediabox.StreamDecoder
+
 // Client is the host process's end of a media worker connection.
 type Client = mediabox.Client
 
@@ -82,6 +94,9 @@ type ClientOptions = mediabox.ClientOptions
 
 // ErrProtocol indicates a wire protocol violation.
 var ErrProtocol = mediabox.ErrProtocol
+
+// ErrStreamClosed reports a stream that has ended or been replaced.
+var ErrStreamClosed = mediabox.ErrStreamClosed
 
 // NewClient starts reading from conn. The callbacks run on the reader goroutine
 // and must not block. Each frame is delivered in a fresh *image.RGBA owned by

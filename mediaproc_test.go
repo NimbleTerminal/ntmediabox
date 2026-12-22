@@ -6,8 +6,10 @@ package ntmediabox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -126,5 +128,57 @@ func TestRootNewClientWithOptionsLendFrames(t *testing.T) {
 	}
 	if p1 != p2 {
 		t.Fatalf("lent frames did not reuse backing buffer: %p vs %p", p1, p2)
+	}
+}
+
+type stubStreamDecoder struct {
+	stubRootDecoder
+	got chan []byte
+}
+
+func (d stubStreamDecoder) LoadStream(req StreamRequest, r io.Reader) error {
+	go func() { b, _ := io.ReadAll(r); d.got <- b }()
+	return nil
+}
+
+func TestRootReexportsStreams(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
+	d := stubStreamDecoder{got: make(chan []byte, 1)}
+	var _ StreamDecoder = d
+	go func() {
+		_ = Serve(b, func(string) (Decoder, error) { return d, nil })
+	}()
+	c := NewClientWithGen(a, nil, nil)
+	if err := c.Handshake("video"); err != nil {
+		t.Fatal(err)
+	}
+	var s *Stream
+	s, err := c.OpenStream(StreamRequest{Limits: Limits{MaxWidth: 640}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if n, err := s.Write(ctx, []byte("media")); n != 5 || err != nil {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	if err := s.End(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case b := <-d.got:
+		if string(b) != "media" {
+			t.Fatalf("read %q", b)
+		}
+	case <-ctx.Done():
+		t.Fatal("the stream did not arrive")
+	}
+	if _, err := s.Write(ctx, []byte("x")); !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("Write after End = %v", err)
+	}
+	if MaxStreamChunkBytes > MaxControlBytes || StreamWindowBytes < MaxStreamChunkBytes {
+		t.Fatal("stream bounds")
 	}
 }

@@ -221,6 +221,61 @@ client, helper, err := ntmediabox.StartMediaHelperWithOptions(
 )
 ```
 
+#### Playing bytes as they arrive (`OpenStream`)
+
+A host that receives media over time, such as a live stream, can send the bytes
+over the same connection instead of staging a file. The worker's decoder must
+implement `ntmediabox.StreamDecoder`:
+
+```go
+func (d *decoder) LoadStream(req ntmediabox.StreamRequest, r io.Reader) error {
+	// Start reading r on another goroutine, and return without waiting for it.
+	// r returns io.EOF after End, and an error once the stream is replaced.
+	return d.start(r)
+}
+```
+
+```go
+stream, err := client.OpenStream(ntmediabox.StreamRequest{
+	Limits: ntmediabox.Limits{MaxWidth: 1920, MaxHeight: 1080, MaxPixels: 1920 * 1080},
+})
+if err != nil {
+	return err
+}
+if err := client.Play(); err != nil { // a stream starts paused, like a file
+	return err
+}
+go func() {
+	for chunk := range chunks {
+		if _, err := stream.Write(ctx, chunk); err != nil {
+			return // ErrStreamClosed, ctx's error, or a dead worker
+		}
+	}
+	_ = stream.End() // what was sent still plays; then Status reports Ended
+}()
+```
+
+`Write` waits while the worker holds more than it has read, so call it from a
+goroutine that may block, and never from a UI loop. `Play`, `Pause`, and
+`Resize` do not wait behind it. The next `Open`, `OpenStream`, or `Stop`
+replaces the stream; its `Write` and `End` then return `ErrStreamClosed`.
+Statuses and frames carry the stream's generation, `stream.Gen()`, until a
+later command raises it.
+
+A decoder without `StreamDecoder` reports `Failed`. A worker built before
+streams existed ends the connection at `OpenStream`, so ship the worker with
+its host.
+
+| Message | Type | Direction | Payload |
+| --- | --- | --- | --- |
+| `msgOpenStream` | `15` | Host $\to$ Worker | `gen u64`, `maxWidth u32`, `maxHeight u32`, `maxPixels u64` (`0` is no limit) |
+| `msgStreamData` | `16` | Host $\to$ Worker | `stream u64`, then at least 1 and at most `16384` bytes of media |
+| `msgStreamEnd` | `17` | Host $\to$ Worker | `stream u64` |
+| `msgStreamAck` | `18` | Worker $\to$ Host | `stream u64`, `consumed u64`: the total read by the decoder so far |
+
+`stream` is the `gen` of the `msgOpenStream` that began it. The host never has
+more than `4 MiB` sent and unacknowledged. Types `12` to `14` are reserved.
+
 ---
 
 ## 3. Render Wire Protocol Specification (`0x20` / `0x21`)

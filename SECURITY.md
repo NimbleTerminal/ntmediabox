@@ -59,6 +59,8 @@ framing (`length == 1 + len(payload)`).
 | Track / caption field length | `MaxTrackFieldBytes = 128` | Longer fields are rejected; worker-supplied fields are sanitized |
 | Caption text | `MaxCaptionTextBytes = 4096` | Must be valid UTF-8; sanitized |
 | Error text | `MaxErrBytes = 1024` | Must be valid UTF-8; sanitized |
+| Stream bytes per message | `MaxStreamChunkBytes = 16384` | Checked by the worker; empty and larger chunks are rejected |
+| Stream bytes in flight | `StreamWindowBytes = 4194304` (4 MiB) | The host sends no more than this unacknowledged, and the worker rejects more. The host rejects an acknowledgement that goes backwards, exceeds the bytes sent, or names a stream it did not open |
 <!-- END GENERATED:media-bounds -->
 
 ### Document, Vector & Still-Image Protocol (`RenderClient` / `ServeRender`)
@@ -116,10 +118,14 @@ Trojan-Source bidi overrides into the host terminal:
   with no symlink traversal outside that directory.
 - **Monotonic command generations (`Gen`):**
   `Client` increments an atomic `uint64` generation counter on every state-changing
-  command (`Open`, `OpenMedia`, `Seek`, `SelectTrack`, `SetCaptionOverlay`,
-  `Stop`). The worker echoes its active `gen` in every `Status` and `Frame`
+  command (`Open`, `OpenMedia`, `OpenStream`, `Seek`, `SelectTrack`,
+  `SetCaptionOverlay`, `Stop`). The worker echoes its active `gen` in every `Status` and `Frame`
   header so the host can deterministically discard stale frames and statuses
   that were already in flight before a seek or file switch.
+- **Streams carry bytes, not names:**
+  `OpenStream` hands the worker media bytes and no path or URL, so the worker
+  needs no access beyond its socket to play them. The host chooses and fetches
+  what it sends.
 - **Immediate kill on timeout or protocol error:**
   `StartMediaHelper` and `StartRenderHelper` wire `onKill` to `Helper.Close()`.
   If the worker violates the wire protocol (`ErrProtocol`) or if a

@@ -15,7 +15,8 @@ two hostile-peer binary wire protocols:
 - **Streaming media (`Client` / `Serve` / `StartMediaHelper`):** Drives a
   confined video or animation decoder (such as `libmpv` via `goffi` in
   `ntvideo` and `ntbrowser`) over a socketpair, streaming bounds-checked RGBA
-  frames and sanitized playback status back to the host.
+  frames and sanitized playback status back to the host. Media is a file staged
+  for the worker, or bytes the host sends as they arrive (`OpenStream`).
 - **Document, vector & still-image rendering (`RenderClient` / `ServeRender` / `StartRenderHelper`):**
   Drives a confined request/response renderer for PDFs (`ntpdf`), SVGs (`ntsvg`),
   Mermaid diagrams, typeset pages (`nttypeset`), and raster images (`ntpicture`).
