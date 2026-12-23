@@ -49,10 +49,12 @@ jobs:
           cmp THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES.md
       - name: Published module graph (no workspace)
         # Fails while the root module uses pkg/mediabox symbols that are not
-        # tagged yet; that is the signal to tag pkg/mediabox and bump go.mod.
+        # tagged yet; `task release` pins and tags them in the right order.
         run: |
           GOWORK=off go vet ./...
           GOWORK=off go test -count=1 ./...
+      - name: Release script
+        run: ./scripts/test-release.sh
       - name: Smoke fuzz
         run: |
           go test -run=^$ -fuzz=FuzzPolicyValidate -fuzztime=1000x .

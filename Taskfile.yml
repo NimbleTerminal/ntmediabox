@@ -22,7 +22,7 @@ tasks:
       - task --list-all
 
   ci:
-    desc: Full preflight gate (fmt-check, whitespace-check, lint, check, build, fuzz)
+    desc: Full preflight gate (fmt-check, whitespace-check, lint, check, build, fuzz, test-release)
     cmds:
       - task: fmt-check
       - task: whitespace-check
@@ -30,6 +30,7 @@ tasks:
       - task: check
       - task: build
       - task: fuzz
+      - task: test-release
 
   fmt:
     desc: Format Go source
@@ -139,6 +140,20 @@ tasks:
     cmds:
       - go vet ./...
       - go test {{.RACE}} -count=1 ./...
+
+  release:
+    desc: 'Cut a release on main: pin pkg/mediabox, check, commit and tag both modules; prints the push commands (task release VERSION=vX.Y.Z [NOTE="what is new"])'
+    requires:
+      vars: [VERSION]
+    env:
+      NOTE: '{{.NOTE}}'
+    cmds:
+      - ./scripts/release.sh '{{.VERSION}}'
+
+  test-release:
+    desc: Test the release script on throwaway repositories
+    cmds:
+      - ./scripts/test-release.sh
 
   check:
     desc: vet, test, wasm, windows, linux, notices-check
