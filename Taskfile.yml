@@ -125,6 +125,7 @@ tasks:
       - go -C pkg/mediabox test -run=^$ -fuzz=FuzzServeRead -fuzztime={{.FUZZTIME}} .
       - go -C pkg/mediabox test -run=^$ -fuzz=FuzzRenderClientResp -fuzztime={{.FUZZTIME}} .
       - go -C pkg/mediabox test -run=^$ -fuzz=FuzzClientRead -fuzztime={{.FUZZTIME}} .
+      - go -C pkg/mediabox test -run=^$ -fuzz=FuzzClientAudio -fuzztime={{.FUZZTIME}} .
 
   test-sandbox-linux:
     desc: Run the sandbox tests on a Linux kernel in Docker

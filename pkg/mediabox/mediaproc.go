@@ -67,7 +67,13 @@ const (
 	msgCaptionOverlay
 )
 
-// Byte-stream messages (stream.go). Types 12 to 14 are reserved.
+// Sound of streams, in KindAV sessions only (audio.go). Type 14 is reserved.
+const (
+	msgAudioState = iota + 12
+	msgAudio
+)
+
+// Byte-stream messages (stream.go).
 const (
 	msgOpenStream = iota + 15
 	msgStreamData
@@ -371,10 +377,16 @@ type Client struct {
 	onFrameGen func(Frame)
 	onKill     func()
 	lendFrames bool
-	frameBuf   []byte     // reader goroutine only; grown to validated w*h*4 when lendFrames is true
-	frameImg   image.RGBA // reader goroutine only; reused header when lendFrames is true
-	dead       chan struct{}
-	once       sync.Once
+
+	onAudioState func(AudioState)
+	onAudio      func(AudioChunk)
+	hasAudio     atomic.Bool // the session is of KindAV
+	audio        clientAudio // reader goroutine only
+
+	frameBuf []byte     // reader goroutine only; grown to validated w*h*4 when lendFrames is true
+	frameImg image.RGBA // reader goroutine only; reused header when lendFrames is true
+	dead     chan struct{}
+	once     sync.Once
 
 	errMu sync.Mutex
 	err   error
@@ -412,6 +424,14 @@ type ClientOptions struct {
 	// copy Frame.Image.Pix (and any needed bounds metadata) into its own memory
 	// before returning.
 	OnFrame func(Frame)
+
+	// OnAudioState and OnAudio are called on the reader goroutine, like
+	// OnStatus, in KindAV sessions: once for a stream before its first sound,
+	// or to say that it has none, and again if its sound ends early. Sound of
+	// a stream that has been replaced is not passed on. Times may jump or go
+	// back. AudioChunk.Samples is valid only until OnAudio returns.
+	OnAudioState func(AudioState)
+	OnAudio      func(AudioChunk)
 
 	// OnKill is invoked at most once when Close is called, when an outbound
 	// command write fails, or when the reader encounters EOF, an I/O error, or
@@ -495,6 +515,9 @@ func NewClientWithOptions(conn io.ReadWriteCloser, opts ClientOptions) *Client {
 		onKill:     opts.OnKill,
 		lendFrames: opts.LendFrames,
 		dead:       make(chan struct{}),
+
+		onAudioState: opts.OnAudioState,
+		onAudio:      opts.OnAudio,
 	}
 	go c.read()
 	return c
@@ -577,10 +600,14 @@ func (c *Client) sendGen(typ byte, build func(gen uint64) []byte) (uint64, error
 	return gen, nil
 }
 
-// Handshake names the kind of media this connection is for (e.g. "video").
+// Handshake names the kind of media this connection is for: KindVideo, KindAV,
+// or one that the worker defines.
 func (c *Client) Handshake(kind string) error {
 	if len(kind) == 0 || len(kind) > maxNameLen {
 		return fmt.Errorf("ntmediabox: invalid kind %q", kind)
+	}
+	if kind == KindAV {
+		c.hasAudio.Store(true) // before the worker can answer
 	}
 	return c.send(msgHello, []byte(kind))
 }
@@ -785,6 +812,14 @@ func (c *Client) read() {
 			}
 			if c.onFrameGen != nil {
 				c.onFrameGen(Frame{Gen: gen, Seq: seq, Image: img})
+			}
+		case typ == msgAudioState && c.hasAudio.Load():
+			if readErr = c.readAudioState(n); readErr != nil {
+				return
+			}
+		case typ == msgAudio && c.hasAudio.Load():
+			if readErr = c.readAudio(n); readErr != nil {
+				return
 			}
 		case typ == msgStreamAck:
 			var body [16]byte

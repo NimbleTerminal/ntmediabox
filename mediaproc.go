@@ -35,6 +35,17 @@ const (
 	MaxNameBytes        = mediabox.MaxNameBytes
 	MaxStreamChunkBytes = mediabox.MaxStreamChunkBytes
 	StreamWindowBytes   = mediabox.StreamWindowBytes
+	AudioSampleRate     = mediabox.AudioSampleRate
+	MaxAudioChannels    = mediabox.MaxAudioChannels
+	MaxAudioChunkFrames = mediabox.MaxAudioChunkFrames
+	AudioHeaderBytes    = mediabox.AudioHeaderBytes
+)
+
+// Kinds of media a session can carry (Client.Handshake). KindAV is KindVideo
+// with the timed sound of streams.
+const (
+	KindVideo = mediabox.KindVideo
+	KindAV    = mediabox.KindAV
 )
 
 // State is what a media decoder is doing.
@@ -85,6 +96,12 @@ type Stream = mediabox.Stream
 // StreamDecoder is an optional interface for a Decoder that can play bytes as
 // they arrive instead of a file.
 type StreamDecoder = mediabox.StreamDecoder
+
+// AudioState says what sound a stream has.
+type AudioState = mediabox.AudioState
+
+// AudioChunk is a piece of a stream's sound.
+type AudioChunk = mediabox.AudioChunk
 
 // Client is the host process's end of a media worker connection.
 type Client = mediabox.Client

@@ -181,7 +181,17 @@ func (c *Client) ackStream(gen, consumed uint64) bool {
 		}
 		return true
 	}
-	return gen != 0 && gen <= c.forgotten || slices.Contains(c.pastStreams, gen)
+	_, known := c.streamKnownLocked(gen)
+	return known
+}
+
+// streamKnownLocked reports whether gen is that of a stream this client
+// opened, and whether it is the current one. The caller holds smu.
+func (c *Client) streamKnownLocked(gen uint64) (current, known bool) {
+	if c.stream != nil && c.stream.gen == gen {
+		return true, true
+	}
+	return false, gen != 0 && gen <= c.forgotten || slices.Contains(c.pastStreams, gen)
 }
 
 const openStreamBytes = 8 + 4 + 4 + 8
