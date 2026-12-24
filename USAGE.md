@@ -274,7 +274,51 @@ its host.
 | `msgStreamAck` | `18` | Worker $\to$ Host | `stream u64`, `consumed u64`: the total read by the decoder so far |
 
 `stream` is the `gen` of the `msgOpenStream` that began it. The host never has
-more than `4 MiB` sent and unacknowledged. Types `12` to `14` are reserved.
+more than `4 MiB` sent and unacknowledged.
+
+#### The sound of a stream (`KindAV`)
+
+A session begun with `client.Handshake(ntmediabox.KindAV)` carries what a
+`KindVideo` session does and the sound of its streams besides. The worker's
+decoder implements `ntmediabox.AudioDecoder` next to `StreamDecoder`:
+
+```go
+func (d *decoder) AudioState() (st ntmediabox.AudioState, known bool) {
+	// known is false until the stream's sound has been looked at. Channels 0
+	// with a Reason means that there is none, or none any more.
+	return ntmediabox.AudioState{Rate: ntmediabox.AudioSampleRate, Channels: 2, MaxFrames: 1024}, true
+}
+
+func (d *decoder) AudioChunk() (c ntmediabox.AudioChunk, due bool) {
+	// The decoder decides how early sound is sent. PTS is on the clock of
+	// Status.Position.
+	return d.nextDue()
+}
+```
+
+The host is given both through `ClientOptions`. The callbacks run on the reader
+goroutine, like `OnStatus`, and must not block:
+
+```go
+ntmediabox.ClientOptions{
+	OnAudioState: func(st ntmediabox.AudioState) { player.Announce(st) },
+	OnAudio:      func(c ntmediabox.AudioChunk) { player.Queue(c.PTS, slices.Clone(c.Samples)) },
+}
+```
+
+A stream's sound that cannot be decoded is not an error of the stream: the
+pictures go on, and `AudioState.Reason` says why it is silent. A decoder that
+returns impossible sound ends the sound of that stream, not the connection.
+Media opened by name has no sound.
+
+| Message | Type | Direction | Payload |
+| --- | --- | --- | --- |
+| `msgAudioState` | `12` | Worker $\to$ Host | `stream u64`, `rate u32` (always `48000`), `channels u8` (`1` or `2`), `maxFrames u32` (at most `4096`), `reasonLen u16` (`0`); for no sound, `rate`, `channels` and `maxFrames` are `0` and the UTF-8 reason of at most `1024` bytes follows, empty when the stream simply has none |
+| `msgAudio` | `13` | Worker $\to$ Host | `stream u64`, `seq u64` (rises from `1`), `time i64` in nanoseconds, `frames u32` (at most `maxFrames`), `flags u8` (bit 0: does not follow on from the chunk before), then `frames * channels` samples as `i16` |
+
+The state comes before a stream's first sound and once more if the sound ends
+early. A worker built before sound existed does not know the kind and ends the
+connection, so ship the worker with its host. Type `14` is reserved.
 
 ---
 

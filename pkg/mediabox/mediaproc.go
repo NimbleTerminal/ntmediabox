@@ -1051,7 +1051,8 @@ func statusEqual(a, b Status) bool {
 
 // Serve runs the worker's end of a connection until the connection closes or
 // a protocol error occurs. open returns the Decoder for the kind named in the
-// client's handshake.
+// client's handshake. In a session of KindAV, a Decoder that is also an
+// AudioDecoder has the sound of its streams sent too.
 func Serve(conn io.ReadWriter, open func(kind string) (Decoder, error)) error {
 	return serve(conn, open, nil)
 }
@@ -1074,6 +1075,10 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 		return err
 	}
 	defer func() { _ = d.Close() }()
+	var audio workerAudio
+	if string(kind) == KindAV {
+		audio.d, _ = d.(AudioDecoder)
+	}
 
 	type command struct {
 		typ    byte
@@ -1178,6 +1183,7 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 				hasLast = false
 				stream.close()
 				stream = nil
+				audio.stop()
 				fail(d.Load(req))
 				loaded = true
 			case msgPlay:
@@ -1236,6 +1242,7 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 				hasLast = false
 				stream.close()
 				stream = nil
+				audio.stop()
 				unload()
 			case msgOpenStream:
 				gen = c.stream.gen
@@ -1250,8 +1257,10 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 					unload()
 					fail(errNoStreams)
 				}
+				audio.open(gen)
 				if lastErr != "" {
 					stream.close() // what still arrives is dropped
+					audio.stop()
 				}
 			default:
 				return ErrProtocol
@@ -1266,6 +1275,11 @@ func serve(conn io.ReadWriter, open func(kind string) (Decoder, error), ticks <-
 						return err
 					}
 				}
+			}
+			// Before the status, so that a stream's last sound comes before
+			// the word that it has ended.
+			if err := audio.round(conn, &mw); err != nil {
+				return err
 			}
 			var s Status
 			if loaded {

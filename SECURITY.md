@@ -61,6 +61,8 @@ framing (`length == 1 + len(payload)`).
 | Error text | `MaxErrBytes = 1024` | Must be valid UTF-8; sanitized |
 | Stream bytes per message | `MaxStreamChunkBytes = 16384` | Checked by the worker; empty and larger chunks are rejected |
 | Stream bytes in flight | `StreamWindowBytes = 4194304` (4 MiB) | The host sends no more than this unacknowledged, and the worker rejects more. The host rejects an acknowledgement that goes backwards, exceeds the bytes sent, or names a stream it did not open |
+| Sound format | `AudioSampleRate = 48000`, `MaxAudioChannels = 2` | Only in `KindAV` sessions; another rate or more channels are rejected |
+| Sound per message | `MaxAudioChunkFrames = 4096`, `AudioHeaderBytes = 29` | `1 <= frames <= maxFrames <= MaxAudioChunkFrames` and `n == 1 + 29 + frames*channels*2`, checked before sample memory is allocated or grown |
 <!-- END GENERATED:media-bounds -->
 
 ### Document, Vector & Still-Image Protocol (`RenderClient` / `ServeRender`)
@@ -122,6 +124,12 @@ Trojan-Source bidi overrides into the host terminal:
   `SetCaptionOverlay`, `Stop`). The worker echoes its active `gen` in every `Status` and `Frame`
   header so the host can deterministically discard stale frames and statuses
   that were already in flight before a seek or file switch.
+- **Sound has the generation of its stream:**
+  In a `KindAV` session, sound of a stream that has been replaced is read and
+  dropped. Sound of a stream that was never opened, before the stream's sound
+  state, or after a state that said there is none ends the connection, as does a
+  sequence that does not rise. Times are the worker's claim and are passed on
+  even when they jump: whoever plays the sound has to cope with that.
 - **Streams carry bytes, not names:**
   `OpenStream` hands the worker media bytes and no path or URL, so the worker
   needs no access beyond its socket to play them. The host chooses and fetches
@@ -159,5 +167,5 @@ When modifying `ntmediabox`, verify every item below:
       `task security-doc`; never edit the generated tables by hand.
 - [ ] **Fuzz coverage:** Any change to wire encoding or parsing must keep
       `FuzzParseStatusAndOpen`, `FuzzSanitizeAndTruncateUTF8`, `FuzzServeRead`,
-      `FuzzRenderClientResp`, and `FuzzClientRead` passing.
+      `FuzzRenderClientResp`, `FuzzClientRead`, and `FuzzClientAudio` passing.
 - [ ] **Preflight gate:** Run `task ci` before committing.

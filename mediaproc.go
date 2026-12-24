@@ -97,6 +97,10 @@ type Stream = mediabox.Stream
 // they arrive instead of a file.
 type StreamDecoder = mediabox.StreamDecoder
 
+// AudioDecoder is an optional interface for a StreamDecoder that also has a
+// stream's sound. Serve asks it in KindAV sessions only.
+type AudioDecoder = mediabox.AudioDecoder
+
 // AudioState says what sound a stream has.
 type AudioState = mediabox.AudioState
 

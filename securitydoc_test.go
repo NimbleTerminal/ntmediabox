@@ -54,6 +54,10 @@ func renderMediaBounds() string {
 			"Checked by the worker; empty and larger chunks are rejected"},
 		{"Stream bytes in flight", fmt.Sprintf("`StreamWindowBytes = %d` (%d MiB)", mediabox.StreamWindowBytes, mediabox.StreamWindowBytes>>20),
 			"The host sends no more than this unacknowledged, and the worker rejects more. The host rejects an acknowledgement that goes backwards, exceeds the bytes sent, or names a stream it did not open"},
+		{"Sound format", fmt.Sprintf("`AudioSampleRate = %d`, `MaxAudioChannels = %d`", mediabox.AudioSampleRate, mediabox.MaxAudioChannels),
+			"Only in `KindAV` sessions; another rate or more channels are rejected"},
+		{"Sound per message", fmt.Sprintf("`MaxAudioChunkFrames = %d`, `AudioHeaderBytes = %d`", mediabox.MaxAudioChunkFrames, mediabox.AudioHeaderBytes),
+			fmt.Sprintf("`1 <= frames <= maxFrames <= MaxAudioChunkFrames` and `n == 1 + %d + frames*channels*2`, checked before sample memory is allocated or grown", mediabox.AudioHeaderBytes)},
 	}
 	return renderBoundsTable(rows)
 }
@@ -136,6 +140,8 @@ func TestUsageDocStatesEnforcedLimits(t *testing.T) {
 		fmt.Sprintf("header is `%d` bytes", mediabox.RenderRespHeaderBytes),
 		fmt.Sprintf("at most `%d` bytes", mediabox.MaxStreamChunkBytes),
 		fmt.Sprintf("more than `%d MiB`", mediabox.StreamWindowBytes>>20),
+		fmt.Sprintf("(always `%d`)", mediabox.AudioSampleRate),
+		fmt.Sprintf("(at most `%d`)", mediabox.MaxAudioChunkFrames),
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("USAGE.md does not state %q", want)

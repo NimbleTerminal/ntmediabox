@@ -5,7 +5,9 @@ package mediabox
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -45,6 +47,25 @@ type AudioChunk struct {
 	Channels      int
 	Samples       []int16 // interleaved; only valid until the callback returns
 }
+
+// AudioDecoder is an optional interface for a StreamDecoder that also has a
+// stream's sound. Serve asks on the goroutine that calls all other methods, in
+// KindAV sessions only, 30 times a second and before it asks for Status.
+type AudioDecoder interface {
+	// AudioState says what sound the current stream has. known is false until
+	// that can be told. Channels 0 ends the stream's sound for good, so it is
+	// for after the last chunk. Serve sets Gen.
+	AudioState() (st AudioState, known bool)
+
+	// AudioChunk returns the next chunk when it is time to send it. It is
+	// asked until nothing is due, at most 64 times in one round. Serve sets
+	// Gen and Seq, and has finished with Samples before it calls again.
+	AudioChunk() (c AudioChunk, due bool)
+}
+
+// maxAudioChunksPerRound bounds what Serve sends before it goes on with
+// status, pictures and commands.
+const maxAudioChunksPerRound = 64
 
 // clientAudio is what a Client knows about the current stream's sound. It
 // belongs to the reader goroutine.
@@ -189,4 +210,92 @@ func parseAudioState(b []byte) (AudioState, bool) {
 		MaxFrames: int(frames),
 		Reason:    reason,
 	}, true
+}
+
+func appendAudioState(buf []byte, st AudioState) []byte {
+	buf = binary.BigEndian.AppendUint64(buf, st.Gen)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(st.Rate))
+	buf = append(buf, byte(st.Channels))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(st.MaxFrames))
+	return appendStr(buf, strings.ToValidUTF8(st.Reason, "?"), maxErrLen)
+}
+
+// workerAudio sends a stream's sound for Serve. A mistake of the decoder ends
+// that stream's sound with a reason. The host would end the connection for it.
+type workerAudio struct {
+	d        AudioDecoder // nil when the session or the decoder has no sound
+	on       bool         // the current stream may still have sound
+	sent     AudioState   // of the current stream; Channels 0 until there is one
+	seq      uint64
+	stateBuf []byte
+	samples  []byte
+}
+
+// open begins with a new stream, and stop ends with the current one.
+func (a *workerAudio) open(gen uint64) { a.on, a.sent, a.seq = a.d != nil, AudioState{Gen: gen}, 0 }
+func (a *workerAudio) stop()           { a.on = false }
+
+func (a *workerAudio) announce(w io.Writer, mw *msgWriter, st AudioState) error {
+	st.Gen = a.sent.Gen
+	a.sent, a.on = st, st.Channels != 0
+	a.stateBuf = appendAudioState(a.stateBuf[:0], st)
+	return mw.writeMsg(w, msgAudioState, a.stateBuf)
+}
+
+func (a *workerAudio) mistake(w io.Writer, mw *msgWriter, format string, args ...any) error {
+	return a.announce(w, mw, AudioState{Reason: "decoder returned " + fmt.Sprintf(format, args...)})
+}
+
+// round sends what is due.
+func (a *workerAudio) round(w io.Writer, mw *msgWriter) error {
+	if !a.on {
+		return nil
+	}
+	if st, known := a.d.AudioState(); known {
+		st.Gen = a.sent.Gen
+		switch {
+		case st.Channels == 0:
+			return a.announce(w, mw, AudioState{Reason: st.Reason})
+		case st.Rate != AudioSampleRate || st.Channels < 0 || st.Channels > MaxAudioChannels || st.MaxFrames < 1 || st.MaxFrames > MaxAudioChunkFrames:
+			return a.mistake(w, mw, "sound at %d Hz in %d channels, up to %d frames at once", st.Rate, st.Channels, st.MaxFrames)
+		case a.sent.Channels == 0:
+			st.Reason = ""
+			if err := a.announce(w, mw, st); err != nil {
+				return err
+			}
+		case st.Channels != a.sent.Channels || st.MaxFrames != a.sent.MaxFrames:
+			return a.mistake(w, mw, "another kind of sound for the same stream")
+		}
+	}
+	for range maxAudioChunksPerRound {
+		c, due := a.d.AudioChunk()
+		if !due {
+			return nil
+		}
+		channels := a.sent.Channels
+		if channels == 0 {
+			return a.mistake(w, mw, "sound before it said of what kind")
+		}
+		frames := len(c.Samples) / channels
+		if c.Channels != channels || len(c.Samples)%channels != 0 || frames < 1 || frames > a.sent.MaxFrames {
+			return a.mistake(w, mw, "%d samples in %d channels", len(c.Samples), c.Channels)
+		}
+		a.seq++
+		var h [audioHeader]byte
+		binary.BigEndian.PutUint64(h[0:8], a.sent.Gen)
+		binary.BigEndian.PutUint64(h[8:16], a.seq)
+		binary.BigEndian.PutUint64(h[16:24], uint64(c.PTS))
+		binary.BigEndian.PutUint32(h[24:28], uint32(frames))
+		if c.Discontinuity {
+			h[28] = audioFlagDisjoint
+		}
+		a.samples = a.samples[:0]
+		for _, s := range c.Samples {
+			a.samples = binary.BigEndian.AppendUint16(a.samples, uint16(s))
+		}
+		if err := mw.writeMsg(w, msgAudio, h[:], a.samples); err != nil {
+			return err
+		}
+	}
+	return nil
 }
