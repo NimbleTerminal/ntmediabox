@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"testing"
 	"time"
 )
@@ -354,6 +355,63 @@ func TestStreamUnsupported(t *testing.T) {
 	}
 }
 
+func TestLiveReachesTheDecoder(t *testing.T) {
+	d := newStreamDecoder()
+	c, _ := serveDecoder(t, d)
+	for _, live := range []bool{true, false} {
+		if _, err := c.OpenStream(StreamRequest{Live: live}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-d.reqs:
+			if got.Live != live {
+				t.Fatalf("Live = %v, want %v", got.Live, live)
+			}
+		case <-time.After(patience):
+			t.Fatal("the decoder was not given a stream")
+		}
+	}
+}
+
+func TestOpenStreamNotLiveIsUnchanged(t *testing.T) {
+	req := StreamRequest{Limits: Limits{MaxWidth: 640, MaxHeight: 360, MaxPixels: 230400}}
+	b := encodeOpenStream(7, req)
+	want := []byte{0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 2, 0x80, 0, 0, 1, 0x68, 0, 0, 0, 0, 0, 3, 0x84, 0}
+	if !bytes.Equal(b, want) {
+		t.Fatalf("encoded % x", b)
+	}
+	gen, got, ok := parseOpenStream(b)
+	if !ok || gen != 7 || got != req {
+		t.Fatalf("parsed %d %+v %v", gen, got, ok)
+	}
+}
+
+func TestOpenStreamLiveRoundTrip(t *testing.T) {
+	req := StreamRequest{Limits: Limits{MaxWidth: 640}, Live: true}
+	b := encodeOpenStream(9, req)
+	if len(b) != openStreamBytes+1 || b[openStreamBytes] != 1 {
+		t.Fatalf("encoded % x", b)
+	}
+	if gen, got, ok := parseOpenStream(b); !ok || gen != 9 || got != req {
+		t.Fatalf("parsed %d %+v %v", gen, got, ok)
+	}
+}
+
+func TestOpenStreamRejectsUnknownFlags(t *testing.T) {
+	base := encodeOpenStream(1, StreamRequest{})
+	for _, flags := range []byte{2, 3, 0x80, 0xff} {
+		if _, _, ok := parseOpenStream(append(slices.Clone(base), flags)); ok {
+			t.Errorf("flags %#x accepted", flags)
+		}
+	}
+	if _, req, ok := parseOpenStream(append(slices.Clone(base), 0)); !ok || req.Live {
+		t.Errorf("a zero flags byte: %+v %v", req, ok)
+	}
+	if _, _, ok := parseOpenStream(append(slices.Clone(base), 1, 0)); ok {
+		t.Error("26 bytes accepted")
+	}
+}
+
 func streamMsg(typ byte, gen uint64, rest ...byte) []byte {
 	var b bytes.Buffer
 	_ = writeMsg(&b, typ, u64(gen), rest)
@@ -440,6 +498,8 @@ func TestWorkerRejectsMalformedStreamMessages(t *testing.T) {
 		"long end":       {openStreamMsg(1), streamMsg(msgStreamEnd, 1, 0)},
 		"short open":     {streamMsg(msgOpenStream, 1, make([]byte, 15)...)},
 		"negative limit": {negative},
+		"unknown flag":   {streamMsg(msgOpenStream, 1, append(make([]byte, 16), 2)...)},
+		"long open":      {streamMsg(msgOpenStream, 1, make([]byte, 18)...)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			conn, done := rawWorker(t, newStreamDecoder())

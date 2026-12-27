@@ -867,6 +867,13 @@ func FuzzServeRead(f *testing.F) {
 		stream.Write(m)
 	}
 	f.Add(stream.Bytes())
+	// A buffer of its own: resetting stream would overwrite the seed above.
+	var live bytes.Buffer
+	_ = writeMsg(&live, msgHello, []byte("video"))
+	live.Write(streamMsg(msgOpenStream, 5, append(make([]byte, 16), openStreamLive)...))
+	live.Write(streamMsg(msgStreamData, 5, 1, 2, 3))
+	live.Write(streamMsg(msgStreamEnd, 5))
+	f.Add(live.Bytes())
 	f.Fuzz(func(t *testing.T, data []byte) {
 		d := newStreamDecoder()
 		d.drain = true

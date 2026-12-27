@@ -31,6 +31,11 @@ var errNoStreams = errors.New("this media decoder does not play streams")
 // StreamRequest configures a byte stream.
 type StreamRequest struct {
 	Limits Limits // MaxFileBytes is ignored: a stream has no size
+
+	// Live says the bytes are a live feed: a decoder that knows how keeps to
+	// the newest picture and sound instead of playing everything. A decoder may
+	// ignore it.
+	Live bool
 }
 
 // StreamDecoder is an optional interface for a Decoder that can play bytes as
@@ -194,18 +199,37 @@ func (c *Client) streamKnownLocked(gen uint64) (current, known bool) {
 	return false, gen != 0 && gen <= c.forgotten || slices.Contains(c.pastStreams, gen)
 }
 
-const openStreamBytes = 8 + 4 + 4 + 8
+// A msgOpenStream is openStreamBytes long, or one byte longer to carry flags.
+const (
+	openStreamBytes = 8 + 4 + 4 + 8
+	openStreamLive  = 1 << 0
+)
 
 func encodeOpenStream(gen uint64, req StreamRequest) []byte {
-	buf := make([]byte, 0, openStreamBytes)
+	buf := make([]byte, 0, openStreamBytes+1)
 	buf = binary.BigEndian.AppendUint64(buf, gen)
 	buf = binary.BigEndian.AppendUint32(buf, uint32(max(req.Limits.MaxWidth, 0)))
 	buf = binary.BigEndian.AppendUint32(buf, uint32(max(req.Limits.MaxHeight, 0)))
-	return binary.BigEndian.AppendUint64(buf, uint64(max(req.Limits.MaxPixels, 0)))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(max(req.Limits.MaxPixels, 0)))
+	var flags byte
+	if req.Live {
+		flags |= openStreamLive
+	}
+	if flags != 0 {
+		buf = append(buf, flags)
+	}
+	return buf
 }
 
 func parseOpenStream(b []byte) (uint64, StreamRequest, bool) {
-	if len(b) != openStreamBytes {
+	if len(b) != openStreamBytes && len(b) != openStreamBytes+1 {
+		return 0, StreamRequest{}, false
+	}
+	var flags byte
+	if len(b) > openStreamBytes {
+		flags = b[openStreamBytes]
+	}
+	if flags&^openStreamLive != 0 {
 		return 0, StreamRequest{}, false
 	}
 	l := Limits{
@@ -216,7 +240,7 @@ func parseOpenStream(b []byte) (uint64, StreamRequest, bool) {
 	if l.MaxWidth < 0 || l.MaxHeight < 0 || l.MaxPixels < 0 {
 		return 0, StreamRequest{}, false
 	}
-	return binary.BigEndian.Uint64(b[:8]), StreamRequest{Limits: l}, true
+	return binary.BigEndian.Uint64(b[:8]), StreamRequest{Limits: l, Live: flags&openStreamLive != 0}, true
 }
 
 // workerStream is the worker's end. Serve's reader puts bytes in and never

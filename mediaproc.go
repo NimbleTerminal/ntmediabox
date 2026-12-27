@@ -87,7 +87,8 @@ type Decoder = mediabox.Decoder
 // Unloader is an optional interface a Decoder may implement to release media on Stop.
 type Unloader = mediabox.Unloader
 
-// StreamRequest configures a byte stream (Client.OpenStream).
+// StreamRequest configures a byte stream (Client.OpenStream): its picture
+// limits, and whether it is a live feed (Live).
 type StreamRequest = mediabox.StreamRequest
 
 // Stream is the host's end of a byte stream.

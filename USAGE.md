@@ -262,13 +262,17 @@ replaces the stream; its `Write` and `End` then return `ErrStreamClosed`.
 Statuses and frames carry the stream's generation, `stream.Gen()`, until a
 later command raises it.
 
+`StreamRequest.Live` marks a live feed. What a decoder does with it is the
+decoder's affair: it may keep to the newest picture instead of playing every
+one, or ignore the flag.
+
 A decoder without `StreamDecoder` reports `Failed`. A worker built before
-streams existed ends the connection at `OpenStream`, so ship the worker with
-its host.
+streams existed ends the connection at `OpenStream`, and one built before
+v0.7.0 ends it when asked for a live stream, so ship the worker with its host.
 
 | Message | Type | Direction | Payload |
 | --- | --- | --- | --- |
-| `msgOpenStream` | `15` | Host $\to$ Worker | `gen u64`, `maxWidth u32`, `maxHeight u32`, `maxPixels u64` (`0` is no limit) |
+| `msgOpenStream` | `15` | Host $\to$ Worker | `gen u64`, `maxWidth u32`, `maxHeight u32`, `maxPixels u64` (`0` is no limit), then optionally `flags u8` (bit 0: live; the other bits `0`), which the host sends only when a bit is set; a worker ends the connection on any other length or on any other bit |
 | `msgStreamData` | `16` | Host $\to$ Worker | `stream u64`, then at least 1 and at most `16384` bytes of media |
 | `msgStreamEnd` | `17` | Host $\to$ Worker | `stream u64` |
 | `msgStreamAck` | `18` | Worker $\to$ Host | `stream u64`, `consumed u64`: the total read by the decoder so far |
