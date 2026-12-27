@@ -34,6 +34,7 @@ separate process.
 
 - **[Usage & Multi-Language Worker Guide (`USAGE.md`)](./USAGE.md):** Complete host and worker examples for **Go**, **C++**, and **Python**, plus the binary wire layout.
 - **[Security Policy & Perimeter (`SECURITY.md`)](./SECURITY.md):** Hostile-peer wire bounds, terminal escape/bidi sanitization, OS confinement integration, and review checklist for humans and coding agents.
+- **[Changelog (`CHANGELOG.md`)](./CHANGELOG.md):** What changed in each release, with what a host or worker must change to upgrade.
 
 ## Install
 
