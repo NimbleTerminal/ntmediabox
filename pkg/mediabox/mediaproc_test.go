@@ -857,7 +857,7 @@ func FuzzServeRead(f *testing.F) {
 	_ = writeMsg(&stream, msgPlay, nil)
 	_ = writeMsg(&stream, msgPause, nil)
 	_ = writeMsg(&stream, msgClose, u64(2))
-	f.Add(stream.Bytes())
+	f.Add(bytes.Clone(stream.Bytes()))
 	stream.Reset()
 	_ = writeMsg(&stream, msgHello, []byte("video"))
 	for _, m := range [][]byte{
