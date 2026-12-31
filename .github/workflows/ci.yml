@@ -4,18 +4,30 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner for the macOS job (nomac, macos-latest, ...). Empty: the MACOS_RUNNER variable, else macos-latest'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CGO_ENABLED: "0"
   NT_REQUIRE_SANDBOX: "1"
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -27,13 +39,8 @@ jobs:
           go -C pkg/mediabox vet ./...
       - name: Test (root and pkg/mediabox, sandbox required)
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            go test -race -count=1 ./...
-            go -C pkg/mediabox test -race -count=1 ./...
-          else
-            go test -count=1 ./...
-            go -C pkg/mediabox test -count=1 ./...
-          fi
+          go test -count=1 ./...
+          go -C pkg/mediabox test -count=1 ./...
       - name: Cross-build (js/wasm, windows/amd64, linux/amd64, linux/arm64)
         run: |
           GOOS=js GOARCH=wasm go build .
@@ -64,9 +71,45 @@ jobs:
           go -C pkg/mediabox test -run=^$ -fuzz=FuzzRenderClientResp -fuzztime=1000x .
           go -C pkg/mediabox test -run=^$ -fuzz=FuzzClientRead -fuzztime=1000x .
 
+  # What can differ on macOS: its sandbox, the race detector and the release
+  # script. Macs are scarce and can be billed by the minute, so this waits for
+  # Linux: a commit that is broken everywhere never queues for one.
+  #
+  # Which Macs is a setting, not an edit: the repository variable MACOS_RUNNER
+  # names the runner (nomac, say), and with none set it is GitHub's own. To try
+  # a runner first, start this workflow by hand with its name.
+  #
+  # Never use the variable in a job with a secret or a token that can write.
+  # Those stay on GitHub's runners.
+  macos:
+    name: test (macOS)
+    needs: linux
+    runs-on: ${{ inputs.runner || vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+      - name: Vet
+        run: |
+          go vet ./...
+          go -C pkg/mediabox vet ./...
+      - name: Test (root and pkg/mediabox, sandbox required)
+        run: |
+          go test -race -count=1 ./...
+          go -C pkg/mediabox test -race -count=1 ./...
+      - name: Published module graph (no workspace)
+        run: |
+          GOWORK=off go vet ./...
+          GOWORK=off go test -count=1 ./...
+      - name: Release script
+        run: ./scripts/test-release.sh
+
   # Early warning only: the released module pins a tagged ntconfine.
   ntconfine-main:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     continue-on-error: true
     defaults:
       run:
