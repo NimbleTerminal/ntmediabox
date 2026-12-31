@@ -7,6 +7,7 @@ Versions are those of the root module. `pkg/mediabox` is tagged separately
 
 ### Changed
 
+- **Requires Go 1.27**, up from 1.26, in both modules.
 - **Requires `ntconfine` v0.5.0.** `Policy` gains its `Speaker` field, sound output
   for a macOS worker.
 

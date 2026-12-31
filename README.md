@@ -38,7 +38,7 @@ separate process.
 
 ## Install
 
-Requires Go 1.26 or later (`CGO_ENABLED=0`).
+Requires Go 1.27 or later (`CGO_ENABLED=0`).
 
 ```sh
 # Full sandboxed helper launcher + wire protocols
