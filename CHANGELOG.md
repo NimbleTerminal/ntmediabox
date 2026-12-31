@@ -3,7 +3,7 @@
 Versions are those of the root module. `pkg/mediabox` is tagged separately
 (`pkg/mediabox/vX.Y.Z`) and released in lockstep with it.
 
-## Unreleased
+## v0.8.0 (2026-12-30)
 
 ### Changed
 
