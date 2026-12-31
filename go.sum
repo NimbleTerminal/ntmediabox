@@ -1,6 +1,6 @@
-nimbleterminal.dev/ntconfine v0.4.0 h1:/qM+p00x2M9d66frvXdL/9uOx0QY1Ql6dSo/94kccuQ=
-nimbleterminal.dev/ntconfine v0.4.0/go.mod h1:A5foZRVTwmGPwKjKcpe2N5pacFLkSOL9BymiNwx0bdQ=
-nimbleterminal.dev/ntconfine/pkg/confine v0.4.0 h1:E6p2twp6glvH0cBlbSjrKLVDqpDlL1TaanFw33MykeI=
-nimbleterminal.dev/ntconfine/pkg/confine v0.4.0/go.mod h1:SZhYAR6sFLohqY8Uu57x3M6rzuzsMd2E9D5agF3XR20=
+nimbleterminal.dev/ntconfine v0.5.0 h1:qNJctk1d1n6ufnpICt7CW6vzTWxGqHtN2GCo6UeGdNo=
+nimbleterminal.dev/ntconfine v0.5.0/go.mod h1:OY2/5v3Enqkxj8HsRMxH7FIg9IBRNKxohzY2nDJzXas=
+nimbleterminal.dev/ntconfine/pkg/confine v0.5.0 h1:tSVhWXt2PIXxi3Jx6beyT+9Ivr/k5yjVyFlbsQVLjGo=
+nimbleterminal.dev/ntconfine/pkg/confine v0.5.0/go.mod h1:SZhYAR6sFLohqY8Uu57x3M6rzuzsMd2E9D5agF3XR20=
 nimbleterminal.dev/ntmediabox/pkg/mediabox v0.7.0 h1:3mvvlkkW7/64U3Jsj8PzQTC9SnPi0mX3+9oCDcXkjao=
 nimbleterminal.dev/ntmediabox/pkg/mediabox v0.7.0/go.mod h1:xhqy84YnNQvoSKQjSvJSSku2mKCP4tzI44fgOu4NlgU=

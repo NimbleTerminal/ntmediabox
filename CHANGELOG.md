@@ -3,6 +3,13 @@
 Versions are those of the root module. `pkg/mediabox` is tagged separately
 (`pkg/mediabox/vX.Y.Z`) and released in lockstep with it.
 
+## Unreleased
+
+### Changed
+
+- **Requires `ntconfine` v0.5.0.** `Policy` gains its `Speaker` field, sound output
+  for a macOS worker.
+
 ## v0.7.0 (2026-12-27)
 
 ### Added
